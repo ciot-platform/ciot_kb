@@ -1,0 +1,42 @@
+# Serial-Port State
+
+## Policy
+
+A serial port is local user state, not repository configuration.
+
+- Ask for a port once when the host/target/profile has no saved selection.
+- Save it only after the user explicitly confirms it.
+- Reuse it in later invocations and sessions.
+- Never hardcode or assume a port.
+- Never fall back to the first available port.
+- Never infer a WSL path from a Windows `COM` name or vice versa.
+- If the saved port is unavailable, stop with an actionable error.
+- Replace it only when the user explicitly requests port reconfiguration.
+
+## Suggested local locations
+
+- Windows: the current user's local application-data directory outside the repository;
+- Linux/WSL: the current user's config directory, normally under the home directory;
+- do not store under the Git worktree.
+
+Use a target/profile key, so ESP32 and nRF52 can have independent runtime port selections. A J-Link programmer is not automatically a CIOT UART profile.
+
+## First selection flow
+
+1. Check for saved state for the exact host, target, and profile.
+2. If found, report or silently reuse it according to the tool's normal behavior; do not prompt again.
+3. If absent, list candidates for information only.
+4. Ask the user to select the port exactly once.
+5. Validate that the chosen port can be addressed by the current host.
+6. Persist only the confirmed selection.
+
+## Later invocation flow
+
+1. Load the saved selection.
+2. Validate availability.
+3. On failure, report the saved value and remediation. Do not enumerate-and-switch.
+4. Continue only if the user explicitly requests `reconfigure port` or supplies a different confirmed port for that command.
+
+## Security
+
+Serial state may reveal local hardware layout. Keep real state outside Git. The versioned template must contain placeholders only.

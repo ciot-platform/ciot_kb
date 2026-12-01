@@ -1,0 +1,10 @@
+# CIOT KB repository instructions
+
+- Write all CIOT documentation, KB entries, and skill instructions in English.
+- Keep knowledge factual and index implementation details from `ciot_c` and `ciot_protos`; do not copy complete structures, protobufs, generated files, or large implementations.
+- Keep Prodaq-specific knowledge, credentials, products, and endpoints out of this repository.
+- Never hardcode or infer a serial port. Ask once only when no saved selection exists, persist it outside Git, and reuse it until the user explicitly requests reconfiguration.
+- Never fall back to a different serial port when the saved port is unavailable.
+- Treat ESP32 OTA and nRF52 DFU as separate workflows.
+- Mark unsupported or feature-disabled behavior honestly in the capability matrix.
+- Require explicit confirmation before erase, recover, DFU, OTA, reset, or other destructive/state-changing operations when the active tool does not provide a clear confirmation itself.

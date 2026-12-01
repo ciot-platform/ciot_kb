@@ -1,0 +1,25 @@
+# Local machine state. Never commit real device configuration.
+.ciot-kb/
+*.local.json
+*.local.yaml
+*.local.yml
+
+# Credentials and private material
+.env
+.env.*
+*.key
+*.pem
+*.p12
+
+# Firmware artifacts
+*.bin
+*.hex
+*.elf
+build/
+dist/
+
+# Python tooling
+__pycache__/
+*.pyc
+.venv/
+venv/

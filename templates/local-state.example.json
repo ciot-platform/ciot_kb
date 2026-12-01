@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "profiles": {
+    "esp32": {
+      "serial": {
+        "port": "<explicitly selected port>",
+        "baud": "<explicitly selected baud rate>"
+      }
+    },
+    "nrf52": {
+      "serial": {
+        "port": "<explicitly selected port>",
+        "baud": "<explicitly selected baud rate>"
+      }
+    }
+  }
+}
