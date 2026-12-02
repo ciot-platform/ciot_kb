@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -86,7 +87,11 @@ def discover_ports() -> list[dict[str, str]]:
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_SerialPort | Select-Object DeviceID,Name,Description | ConvertTo-Json -Compress",
+            "Get-PnpDevice -Class Ports -PresentOnly | "
+            r"Where-Object { $_.FriendlyName -match '\(COM\d+\)' } | "
+            "ForEach-Object { $port = [regex]::Match($_.FriendlyName, 'COM\\d+').Value; "
+            "[pscustomobject]@{ port=$port; name=$_.FriendlyName; description=$_.InstanceId } } | "
+            "ConvertTo-Json -Compress",
         ]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         if result.returncode != 0:
@@ -98,18 +103,52 @@ def discover_ports() -> list[dict[str, str]]:
         rows = parsed if isinstance(parsed, list) else [parsed]
         return [
             {
-                "port": str(row.get("DeviceID", "")),
-                "name": str(row.get("Name", "")),
-                "description": str(row.get("Description", "")),
+                "port": str(row.get("port", "")),
+                "name": str(row.get("name", "")),
+                "description": str(row.get("description", "")),
             }
             for row in rows
-            if row.get("DeviceID")
+            if row.get("port")
         ]
 
+    return discover_linux_ports(Path("/dev"))
+
+
+def discover_linux_ports(dev_path: Path) -> list[dict[str, str]]:
     candidates: list[dict[str, str]] = []
-    for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
-        for path in Path("/dev").glob(Path(pattern).name):
-            candidates.append({"port": str(path), "name": path.name, "description": "serial device"})
+    by_id = dev_path / "serial" / "by-id"
+    aliases: dict[Path, list[str]] = {}
+    if by_id.exists():
+        for alias in by_id.iterdir():
+            try:
+                aliases.setdefault(alias.resolve(), []).append(str(alias))
+            except OSError:
+                continue
+
+    for pattern in ("ttyUSB*", "ttyACM*"):
+        for path in sorted(dev_path.glob(pattern)):
+            try:
+                resolved = path.resolve()
+            except OSError:
+                resolved = path
+            aliases_for_port = aliases.get(resolved, [])
+            driver = "serial device"
+            device_link = Path("/sys/class/tty") / path.name / "device"
+            try:
+                driver_target = (device_link / "driver").resolve()
+                if driver_target.name:
+                    driver = driver_target.name
+            except OSError:
+                pass
+            candidates.append(
+                {
+                    "port": str(path),
+                    "name": path.name,
+                    "description": driver,
+                    "aliases": ",".join(sorted(aliases_for_port)),
+                    "wsl": "true" if "microsoft" in platform.release().lower() else "false",
+                }
+            )
     return candidates
 
 

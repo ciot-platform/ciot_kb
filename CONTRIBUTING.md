@@ -37,3 +37,7 @@ Every technical claim should identify at least one canonical source in `ciot_c` 
 ## Skills
 
 Store project skills in `.github/skills/<skill-name>/SKILL.md`. The folder name and the `name` frontmatter field must match. A description must state when the skill should be used. Keep source details in references loaded only when needed.
+
+## Cross-platform tooling
+
+Shared tools and skills must support Windows and Linux. Do not add a Windows-only or Linux-only workflow without an explicit counterpart or a documented unsupported capability in the matrix. Test state handling and output behavior on both operating-system paths, including WSL where USB access differs.

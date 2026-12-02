@@ -37,6 +37,12 @@ Use a target/profile key, so ESP32 and nRF52 can have independent runtime port s
 3. On failure, report the saved value and remediation. Do not enumerate-and-switch.
 4. Continue only if the user explicitly requests `reconfigure port` or supplies a different confirmed port for that command.
 
+## Cross-platform discovery requirement
+
+The same inventory and confirmation workflow must work on Windows and Linux. Windows discovery uses current PnP/Ports data. Native Linux discovery uses serial device nodes and stable `/dev/serial/by-id` aliases when available. WSL is treated as a separate Linux environment and must report that host identity; a native Windows profile must not be copied into WSL automatically.
+
+The discovery command may identify candidates and stable aliases, but it must never choose a port. Physical unplug/replug remains a user-performed confirmation test, and the selected candidate still requires explicit user confirmation before it is saved.
+
 ## Security
 
 Serial state may reveal local hardware layout. Keep real state outside Git. The versioned template must contain placeholders only.

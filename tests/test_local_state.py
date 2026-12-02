@@ -114,6 +114,40 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 3)
         self.assertEqual(replaced.returncode, 0)
 
+    def test_linux_discovery_lists_supported_serial_nodes(self) -> None:
+        from tools.local_state import discover_linux_ports
+
+        with tempfile.TemporaryDirectory() as directory:
+            dev = Path(directory)
+            usb = dev / "ttyUSB0"
+            acm = dev / "ttyACM0"
+            usb.touch()
+            acm.touch()
+            result = discover_linux_ports(dev)
+
+        ports = {entry["port"] for entry in result}
+        self.assertIn(str(usb), ports)
+        self.assertIn(str(acm), ports)
+
+    def test_linux_discovery_exposes_stable_by_id_alias(self) -> None:
+        from tools.local_state import discover_linux_ports
+
+        with tempfile.TemporaryDirectory() as directory:
+            dev = Path(directory)
+            port = dev / "ttyUSB0"
+            alias_dir = dev / "serial" / "by-id"
+            alias_dir.mkdir(parents=True)
+            port.touch()
+            alias = alias_dir / "usb-example-id"
+            try:
+                alias.symlink_to(port)
+            except (NotImplementedError, OSError):
+                self.skipTest("Directory symlinks are unavailable")
+            result = discover_linux_ports(dev)
+
+        entry = next(item for item in result if item["name"] == "ttyUSB0")
+        self.assertEqual(entry["aliases"], str(alias))
+
 
 if __name__ == "__main__":
     unittest.main()

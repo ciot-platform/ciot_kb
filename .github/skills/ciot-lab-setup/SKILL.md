@@ -18,13 +18,16 @@ The versioned `templates/local-state.example.json` is documentation only. Never 
 2. Ask the user which physical devices are available. Capture one explicit device at a time: target, board/kit, intended role, and capabilities to test.
 3. Save only user-confirmed facts. Use target values supported by the tool: `esp32`, `nrf52-pca10040`, `windows`, `linux`, or `wsl`.
 4. For each device, use `tools/local_state.py set-device` with an explicit stable id and enabled capabilities.
-5. Before selecting a serial port, run `tools/local_state.py list-ports`. This command only lists candidates; it must never select one.
-6. Ask the user to identify/confirm the port for the exact target/profile. Prefer unplug/replug observation or the board's displayed USB identity, not guessing from ordering.
-7. Ask for the port once. After explicit confirmation, save it with `tools/local_state.py set`; include the baud rate supported by the target workflow.
-8. Do not replace an existing port profile unless the user explicitly asks to reconfigure it. In that case use `--replace`.
-9. Confirm host-specific mappings separately. A Windows `COM` path, a Linux `/dev/...` path, and a WSL path are distinct profiles.
-10. Re-read the saved state, then summarize devices, target/profile mappings, and capabilities available for validation.
-11. Proceed to an environment check and targeted hardware test only after the user requests it or approves the test.
+5. Confirm the current host is Windows, Linux, or WSL. Use the same local-state schema on all three, but never translate one host's saved port into another host automatically.
+6. `tools/local_state.py list-ports` must run on the current host. Windows reports PnP port candidates; Linux reports serial nodes plus stable `/dev/serial/by-id` aliases when available; WSL must be identified separately.
+7. If the user is unsure which port belongs to a board, ask them to disconnect that board and wait for confirmation. Capture a second `list-ports` snapshot, then ask the user to reconnect it and confirm the candidate that disappeared/reappeared. The skill may identify the changed candidate as a test result, but must still ask for explicit user confirmation before saving it.
+8. Never perform the disconnect/reconnect action on behalf of the user; physical cable handling requires the user. Do not identify a device by list order or by assuming a USB driver vendor uniquely maps to one board.
+9. Ask the user to identify/confirm the port for the exact target/profile. Prefer unplug/replug observation or the board's displayed USB identity, not guessing from ordering.
+10. Ask for the port once. After explicit confirmation, save it with `tools/local_state.py set`; include the baud rate supported by the target workflow.
+11. Do not replace an existing port profile unless the user explicitly asks to reconfigure it. In that case use `--replace`.
+12. Confirm host-specific mappings separately. A Windows `COM` path, a Linux `/dev/...` path, and a WSL path are distinct profiles.
+13. Re-read the saved state, then summarize devices, target/profile mappings, and capabilities available for validation.
+14. Proceed to an environment check and targeted hardware test only after the user requests it or approves the test.
 
 ## Questions to ask once
 

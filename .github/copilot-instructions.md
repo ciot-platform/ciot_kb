@@ -8,3 +8,4 @@
 - Treat ESP32 OTA and nRF52 DFU as separate workflows.
 - Mark unsupported or feature-disabled behavior honestly in the capability matrix.
 - Require explicit confirmation before erase, recover, DFU, OTA, reset, or other destructive/state-changing operations when the active tool does not provide a clear confirmation itself.
+- Shared tools and skills must work on Windows and Linux; platform-specific branches must preserve the same workflow, state schema, no-fallback policy, and exit semantics.

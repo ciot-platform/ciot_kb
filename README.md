@@ -50,3 +50,7 @@ Name the symbol and link to the canonical `.proto`, `.h`, `.c`, CMake, Make, or 
 ## Status
 
 The repository is an MVP implementation. Support levels in the capability matrix are evidence-based. A missing or disabled backend is marked `not_supported` or `partial`, never silently treated as working.
+
+## Cross-platform requirement
+
+Operational tools and shared skills must work on both Windows and Linux. WSL must be handled as a distinct Linux host profile when serial or debugger access differs from native Windows. Platform-specific commands may branch internally, but the same user workflow, state schema, no-fallback serial policy, and exit semantics must remain consistent.

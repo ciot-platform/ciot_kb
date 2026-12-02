@@ -30,3 +30,7 @@ Status is target-specific and must be updated when source support or bench valid
 - nRF52 PCA10040 uses ARM GCC/Nordic SDK and the sources under `src/nrf/`.
 - nRF52 has `CIOT_CONFIG_FEATURE_OTA` disabled and `CIOT_CONFIG_FEATURE_DFU` enabled in the reference example.
 - Windows/Linux OTA is not considered supported merely because a public OTA header exists; inspect the platform implementation before changing this matrix.
+
+## Tooling portability
+
+Shared KB tools and skills are required to run on both Windows and Linux. The same local-state schema and no-fallback policy apply on both systems. WSL is a separate Linux host profile, and its USB/serial reachability requires an independent preflight. Static/unit tests are not a substitute for a Linux or WSL hardware validation run.
