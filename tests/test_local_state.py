@@ -159,6 +159,26 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(jlink["confidence"], "deterministic")
         self.assertEqual(jlink["requires_physical_confirmation"], "false")
 
+    def test_jlink_ob_identity_is_deterministic(self) -> None:
+        from tools.local_state import classify_port
+
+        result = classify_port({"port": "TEST", "name": "JLink", "description": "USB\\VID_1366&PID_1061"})
+        self.assertEqual(result["identity"], "segger-jlink-ob")
+        self.assertEqual(result["requires_physical_confirmation"], "false")
+
+    def test_profile_removal_requires_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.run_tool(
+                state_path, "set", "--target", "esp32", "--port", "candidate", "--baud", "115200"
+            )
+            refused = self.run_tool(state_path, "remove-profile", "--target", "esp32")
+            removed = self.run_tool(state_path, "remove-profile", "--target", "esp32", "--confirm")
+            missing = self.run_tool(state_path, "get", "--target", "esp32")
+        self.assertEqual(refused.returncode, 4)
+        self.assertEqual(removed.returncode, 0)
+        self.assertEqual(missing.returncode, 2)
+
     def test_esptool_current_output_is_parsed(self) -> None:
         from tools.local_state import parse_esptool_chip
 

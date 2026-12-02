@@ -19,6 +19,7 @@ from typing import Any
 
 USB_IDENTITIES = {
     ("1366", "1025"): ("segger-jlink", "deterministic", "segger-jlink"),
+    ("1366", "1061"): ("segger-jlink-ob", "deterministic", "segger-jlink"),
     ("1915", "520F"): ("nordic-usb-interface", "deterministic", "nrf"),
     ("1915", "521F"): ("nordic-usb-interface", "deterministic", "nrf"),
     ("1915", "C00A"): ("nordic-connectivity", "deterministic", "nrf"),
@@ -26,7 +27,18 @@ USB_IDENTITIES = {
     ("1A86", "7523"): ("wch-ch340", "inferred", "esp-family"),
 }
 
-ALLOWED_TARGETS = {"esp32", "esp8266", "nrf52-pca10040", "nrf51", "nrf", "windows", "linux", "wsl"}
+ALLOWED_TARGETS = {
+    "esp32",
+    "esp8266",
+    "nrf",
+    "nrf51",
+    "nrf52-pca10040",
+    "nrf52840",
+    "nrf52840-pca10059",
+    "windows",
+    "linux",
+    "wsl",
+}
 ALLOWED_CAPABILITIES = {
     "build",
     "run",
@@ -310,7 +322,7 @@ def preflight_data() -> dict[str, Any]:
     }
 
 
-def nrfjprog_inventory() -> list[dict[str, str]]:
+def nrfjprog_inventory() -> list[dict[str, Any]]:
     executable = command_path("nrfjprog")
     if not executable:
         return []
@@ -318,11 +330,13 @@ def nrfjprog_inventory() -> list[dict[str, str]]:
     serials = re.findall(r"serial number:\s*(\d+)", expanded.stdout)
     com_result = run_command([executable, "--com"])
     version_result = run_command([executable, "--deviceversion"])
-    com_map = {
-        parts[0]: parts[1]
-        for line in com_result.stdout.splitlines()
-        if len(parts := line.split()) >= 2 and parts[0].isdigit() and parts[1].upper().startswith("COM")
-    }
+    com_map: dict[str, list[dict[str, str]]] = {}
+    for line in com_result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].upper().startswith("COM"):
+            com_map.setdefault(parts[0], []).append(
+                {"port": parts[1], "channel": " ".join(parts[2:]) or "unknown"}
+            )
     version_map = {
         parts[0]: " ".join(parts[2:])
         for line in version_result.stdout.splitlines()
@@ -332,7 +346,7 @@ def nrfjprog_inventory() -> list[dict[str, str]]:
         {
             "programmer": "J-Link",
             "serial": serial,
-            "port": com_map.get(serial, ""),
+            "ports": com_map.get(serial, []),
             "device": version_map.get(serial, "UNKNOWN"),
             "confidence": "deterministic" if version_map.get(serial, "UNKNOWN") != "UNKNOWN" else "partial",
             "source": "nrfjprog --ids/--com/--deviceversion",
@@ -344,7 +358,12 @@ def nrfjprog_inventory() -> list[dict[str, str]]:
 def inventory_data() -> dict[str, Any]:
     ports = discover_ports()
     nordic = nrfjprog_inventory()
-    nrf_by_port = {entry["port"]: entry for entry in nordic if entry.get("port")}
+    nrf_by_port = {
+        com["port"]: entry
+        for entry in nordic
+        for com in entry.get("ports", [])
+        if com.get("port")
+    }
     for port in ports:
         if proof := nrf_by_port.get(port["port"]):
             port["candidate_target"] = "nrf"
@@ -464,7 +483,28 @@ def parser() -> argparse.ArgumentParser:
     probe.add_argument("--baud", type=int, default=115200)
     probe.add_argument("--allow-reset", action="store_true")
     probe.set_defaults(handler=probe_esp)
+    remove_parser = subcommands.add_parser("remove-profile", help="remove one profile after explicit user request")
+    remove_parser.add_argument("--target", required=True)
+    remove_parser.add_argument("--profile", default="runtime")
+    remove_parser.add_argument("--confirm", action="store_true")
+    remove_parser.set_defaults(handler=remove_profile)
     return result
+
+
+def remove_profile(args: argparse.Namespace) -> int:
+    if not args.confirm:
+        print("Profile removal requires --confirm after an explicit user request.", file=sys.stderr)
+        return 4
+    path = state_path()
+    state = load_state(path)
+    key = profile_key(args.target, args.profile)
+    if key not in state["profiles"]:
+        print(f"Profile {key} does not exist.", file=sys.stderr)
+        return 2
+    del state["profiles"][key]
+    save_state(path, state)
+    print(f"Removed explicitly selected profile {key} from {path}.")
+    return 0
 
 
 def main() -> int:
