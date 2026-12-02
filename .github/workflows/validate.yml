@@ -12,6 +12,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      - name: Install tool dependencies
+        run: python -m pip install -r requirements-tools.txt
       - name: Validate KB
         run: python tools/validate_kb.py
       - name: Test local-state policy

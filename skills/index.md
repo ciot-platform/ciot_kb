@@ -13,5 +13,6 @@ Project skills are stored in `.github/skills/`. Load the narrowest skill needed 
 - `ciot-ota-update`: perform supported ESP32 OTA updates.
 - `ciot-nrf-dfu`: perform nRF52 DFU as a distinct update flow.
 - `ciot-lab-setup`: collect the user's available hardware inventory and populate local target/serial profiles.
+- `ciot-device-map`: discover an unknown device from interface 0 and probe read-only info/status/config capabilities.
 
 All skills are English-first, source-indexed, and subject to the serial-port and destructive-operation policies.
