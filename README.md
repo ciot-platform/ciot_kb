@@ -40,6 +40,7 @@ Name the symbol and link to the canonical `.proto`, `.h`, `.c`, CMake, Make, or 
 - [Capability matrix](docs/capabilities.md)
 - [Serial-port state policy](docs/workflows/serial-port.md)
 - [Agent skills](skills/index.md)
+- [Hardware discovery workflow](docs/workflows/hardware-discovery.md)
 
 ## Canonical repositories
 

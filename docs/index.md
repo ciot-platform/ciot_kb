@@ -27,4 +27,8 @@
 
 ## Operational guidance
 
-For repeatable task procedures, use the [skill index](../skills/index.md).
+For repeatable task procedures, use the [skill index](../skills/index.md)
+
+## Hardware discovery
+
+- [Hardware discovery and verification](workflows/hardware-discovery.md)

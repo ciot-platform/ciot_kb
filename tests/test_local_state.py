@@ -148,6 +148,28 @@ class LocalStateTests(unittest.TestCase):
         entry = next(item for item in result if item["name"] == "ttyUSB0")
         self.assertEqual(entry["aliases"], str(alias))
 
+    def test_usb_identity_confidence_is_not_automatic_confirmation(self) -> None:
+        from tools.local_state import classify_port
+
+        cp210 = classify_port({"port": "TEST1", "name": "CP210", "description": "USB\\VID_10C4&PID_EA60"})
+        jlink = classify_port({"port": "TEST2", "name": "J-Link", "description": "USB\\VID_1366&PID_1025"})
+
+        self.assertEqual(cp210["confidence"], "inferred")
+        self.assertEqual(cp210["requires_physical_confirmation"], "true")
+        self.assertEqual(jlink["confidence"], "deterministic")
+        self.assertEqual(jlink["requires_physical_confirmation"], "false")
+
+    def test_esptool_current_output_is_parsed(self) -> None:
+        from tools.local_state import parse_esptool_chip
+
+        output = "Detecting chip type... ESP8266\nChip type:          ESP8266EX\n"
+        self.assertEqual(parse_esptool_chip(output), "ESP8266EX")
+
+    def test_esptool_legacy_output_is_parsed(self) -> None:
+        from tools.local_state import parse_esptool_chip
+
+        self.assertEqual(parse_esptool_chip("Chip is ESP32-D0WD\n"), "ESP32-D0WD")
+
 
 if __name__ == "__main__":
     unittest.main()

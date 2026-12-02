@@ -43,6 +43,10 @@ The same inventory and confirmation workflow must work on Windows and Linux. Win
 
 The discovery command may identify candidates and stable aliases, but it must never choose a port. Physical unplug/replug remains a user-performed confirmation test, and the selected candidate still requires explicit user confirmation before it is saved.
 
+## Automatic discovery
+
+Use the confidence-based [hardware discovery workflow](hardware-discovery.md). Exact programmer/target identities and successful bootloader responses can populate a preliminary map without unplugging. Common USB-serial adapters remain inferred until protocol verification or explicit physical confirmation.
+
 ## Security
 
 Serial state may reveal local hardware layout. Keep real state outside Git. The versioned template must contain placeholders only.

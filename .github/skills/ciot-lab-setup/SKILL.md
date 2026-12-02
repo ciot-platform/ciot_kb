@@ -14,20 +14,28 @@ The versioned `templates/local-state.example.json` is documentation only. Never 
 
 ## Procedure
 
-1. Check the local state with `tools/local_state.py list` and report existing entries without exposing any credentials.
-2. Ask the user which physical devices are available. Capture one explicit device at a time: target, board/kit, intended role, and capabilities to test.
-3. Save only user-confirmed facts. Use target values supported by the tool: `esp32`, `nrf52-pca10040`, `windows`, `linux`, or `wsl`.
-4. For each device, use `tools/local_state.py set-device` with an explicit stable id and enabled capabilities.
-5. Confirm the current host is Windows, Linux, or WSL. Use the same local-state schema on all three, but never translate one host's saved port into another host automatically.
-6. `tools/local_state.py list-ports` must run on the current host. Windows reports PnP port candidates; Linux reports serial nodes plus stable `/dev/serial/by-id` aliases when available; WSL must be identified separately.
-7. If the user is unsure which port belongs to a board, ask them to disconnect that board and wait for confirmation. Capture a second `list-ports` snapshot, then ask the user to reconnect it and confirm the candidate that disappeared/reappeared. The skill may identify the changed candidate as a test result, but must still ask for explicit user confirmation before saving it.
-8. Never perform the disconnect/reconnect action on behalf of the user; physical cable handling requires the user. Do not identify a device by list order or by assuming a USB driver vendor uniquely maps to one board.
-9. Ask the user to identify/confirm the port for the exact target/profile. Prefer unplug/replug observation or the board's displayed USB identity, not guessing from ordering.
-10. Ask for the port once. After explicit confirmation, save it with `tools/local_state.py set`; include the baud rate supported by the target workflow.
-11. Do not replace an existing port profile unless the user explicitly asks to reconfigure it. In that case use `--replace`.
-12. Confirm host-specific mappings separately. A Windows `COM` path, a Linux `/dev/...` path, and a WSL path are distinct profiles.
-13. Re-read the saved state, then summarize devices, target/profile mappings, and capabilities available for validation.
-14. Proceed to an environment check and targeted hardware test only after the user requests it or approves the test.
+1. Check the local state with `tools/local_state.py list` and report existing entries without exposing credentials.
+2. Run `tools/local_state.py preflight` on the current host. If nRF, J-Link, ESP-IDF, or esptool is required but unavailable, report the missing tool and obtain approval before installation. Do not install silently.
+3. Run `tools/local_state.py inventory`. It must produce a preliminary map with `deterministic`, `partial`, `inferred`, or `unverified` confidence for every candidate.
+4. Treat exact J-Link/PCA mapping from read-only `nrfjprog` queries as deterministic. Treat known Nordic official USB identities as deterministic hardware-interface identities, but do not claim an exact board target unless a target query proves it.
+5. Treat generic CP210x, CH340, and other common converters as inferred, even when the VID/PID is familiar.
+6. For an inferred ESP candidate, offer one `probe-esp --port <candidate> --allow-reset` command only after the user explicitly confirms the temporary reset/bootline toggle. A successful bootloader response is deterministic; a busy or failed port remains unverified.
+7. Do not reset, erase, flash, or update during preliminary setup. The ESP probe is read-only except for the explicitly approved reset/boot transition.
+8. Run one `watch-ports` window for all remaining inferred candidates. Ask the user to disconnect and reconnect the unidentified boards sequentially. The skill records all events and changes; it does not select a port by itself.
+9. Present the event sequence and ask the user to confirm each board-to-port mapping. Only confirmed mappings are persisted.
+10. Save device inventory with `set-device` and each confirmed serial profile with `set`.
+11. Never replace existing inventory or profiles unless the user explicitly requests reconfiguration; use `--replace` only then.
+12. Re-read the state and summarize deterministic, probe-verified, physically confirmed, and still-unverified entries.
+13. Proceed to build or hardware operations only after the user approves those separate state-changing steps.
+
+## Confidence policy
+
+- `deterministic`: exact USB/programmer identity or successful bootloader/protocol response.
+- `partial`: interface is known but connected target could not be verified.
+- `inferred`: only common VID/PID, driver, path, or alias is known.
+- `unverified`: a probe failed, was blocked, or has not run.
+
+Do not silently upgrade an inferred entry to deterministic. Evidence must come from a tool response or explicit physical confirmation.
 
 ## Questions to ask once
 

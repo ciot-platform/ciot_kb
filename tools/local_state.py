@@ -8,14 +8,25 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 
-ALLOWED_TARGETS = {"esp32", "nrf52-pca10040", "windows", "linux", "wsl"}
+USB_IDENTITIES = {
+    ("1366", "1025"): ("segger-jlink", "deterministic", "segger-jlink"),
+    ("1915", "520F"): ("nordic-usb-interface", "deterministic", "nrf"),
+    ("1915", "521F"): ("nordic-usb-interface", "deterministic", "nrf"),
+    ("1915", "C00A"): ("nordic-connectivity", "deterministic", "nrf"),
+    ("10C4", "EA60"): ("silicon-labs-cp210x", "inferred", "esp-family"),
+    ("1A86", "7523"): ("wch-ch340", "inferred", "esp-family"),
+}
+
+ALLOWED_TARGETS = {"esp32", "esp8266", "nrf52-pca10040", "nrf51", "nrf", "windows", "linux", "wsl"}
 ALLOWED_CAPABILITIES = {
     "build",
     "run",
@@ -80,6 +91,50 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
         path.chmod(0o600)
 
 
+def extract_usb_id(instance_id: str) -> tuple[str, str] | tuple[None, None]:
+    match = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", instance_id.upper())
+    if not match:
+        return None, None
+    return match.group(1), match.group(2)
+
+
+def classify_port(row: dict[str, str]) -> dict[str, str]:
+    result = dict(row)
+    vid, pid = extract_usb_id(row.get("description", ""))
+    result["vid"] = vid or ""
+    result["pid"] = pid or ""
+    identity = USB_IDENTITIES.get((vid or "", pid or ""))
+    if identity:
+        result["identity"] = identity[0]
+        result["confidence"] = identity[1]
+        result["candidate_target"] = identity[2]
+        result["requires_physical_confirmation"] = "true" if identity[1] == "inferred" else "false"
+    else:
+        result["identity"] = "unknown-usb-serial"
+        result["confidence"] = "inferred"
+        result["candidate_target"] = "unknown"
+        result["requires_physical_confirmation"] = "true"
+    if "COM0COM" in row.get("description", "").upper():
+        result["identity"] = "com0com-loopback"
+        result["confidence"] = "deterministic"
+        result["candidate_target"] = "host-loopback"
+        result["requires_physical_confirmation"] = "false"
+    return result
+
+
+def classify_linux_port(row: dict[str, str]) -> dict[str, str]:
+    result = dict(row)
+    port = result.get("port", "")
+    description = result.get("description", "")
+    result["confidence"] = "inferred"
+    result["identity"] = "serial-node"
+    result["candidate_target"] = "unknown"
+    result["requires_physical_confirmation"] = "true"
+    if result.get("aliases") or "cdc_acm" in description.lower() or "cp210x" in description.lower():
+        result["identity"] = description or "usb-serial"
+    return result
+
+
 def discover_ports() -> list[dict[str, str]]:
     if os.name == "nt":
         command = [
@@ -101,17 +156,13 @@ def discover_ports() -> list[dict[str, str]]:
             return []
         parsed = json.loads(output)
         rows = parsed if isinstance(parsed, list) else [parsed]
-        return [
-            {
-                "port": str(row.get("port", "")),
-                "name": str(row.get("name", "")),
-                "description": str(row.get("description", "")),
-            }
-            for row in rows
-            if row.get("port")
-        ]
+        return [classify_port({
+            "port": str(row.get("port", "")),
+            "name": str(row.get("name", "")),
+            "description": str(row.get("description", "")),
+        }) for row in rows if row.get("port")]
 
-    return discover_linux_ports(Path("/dev"))
+    return [classify_linux_port(row) for row in discover_linux_ports(Path("/dev"))]
 
 
 def discover_linux_ports(dev_path: Path) -> list[dict[str, str]]:
@@ -211,6 +262,167 @@ def set_device(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_command(command: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def command_path(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def find_esptool() -> list[str] | None:
+    if path := command_path("esptool.py"):
+        return [path]
+    if path := command_path("esptool"):
+        return [path]
+    if os.name == "nt":
+        for pattern in (r"C:\Espressif\tools\python\*\venv\Scripts\python.exe",):
+            for python_path in sorted(Path("C:/").glob(pattern[3:]), reverse=True):
+                probe = run_command([str(python_path), "-m", "esptool", "version"], 5)
+                if probe.returncode == 0:
+                    return [str(python_path), "-m", "esptool"]
+    return None
+
+
+def find_idf_py() -> str | None:
+    if path := command_path("idf.py"):
+        return path
+    if idf_path := os.environ.get("IDF_PATH"):
+        candidate = Path(idf_path) / "tools" / "idf.py"
+        if candidate.exists():
+            return str(candidate)
+    if os.name == "nt":
+        for candidate in sorted(Path("C:/").glob("esp/*/esp-idf/tools/idf.py"), reverse=True):
+            return str(candidate)
+    return None
+
+
+def preflight_data() -> dict[str, Any]:
+    esptool = find_esptool()
+    return {
+        "host": {"system": platform.system(), "release": platform.release(), "wsl": "microsoft" in platform.release().lower()},
+        "tools": {
+            "nrfjprog": command_path("nrfjprog"),
+            "jlink": command_path("JLink.exe") or command_path("JLinkExe") or command_path("JLink"),
+            "esptool": esptool,
+            "idf_py": find_idf_py(),
+        },
+    }
+
+
+def nrfjprog_inventory() -> list[dict[str, str]]:
+    executable = command_path("nrfjprog")
+    if not executable:
+        return []
+    expanded = run_command([executable, "--ids", "--expand"])
+    serials = re.findall(r"serial number:\s*(\d+)", expanded.stdout)
+    com_result = run_command([executable, "--com"])
+    version_result = run_command([executable, "--deviceversion"])
+    com_map = {
+        parts[0]: parts[1]
+        for line in com_result.stdout.splitlines()
+        if len(parts := line.split()) >= 2 and parts[0].isdigit() and parts[1].upper().startswith("COM")
+    }
+    version_map = {
+        parts[0]: " ".join(parts[2:])
+        for line in version_result.stdout.splitlines()
+        if len(parts := line.split()) >= 3 and parts[0].isdigit()
+    }
+    return [
+        {
+            "programmer": "J-Link",
+            "serial": serial,
+            "port": com_map.get(serial, ""),
+            "device": version_map.get(serial, "UNKNOWN"),
+            "confidence": "deterministic" if version_map.get(serial, "UNKNOWN") != "UNKNOWN" else "partial",
+            "source": "nrfjprog --ids/--com/--deviceversion",
+        }
+        for serial in serials
+    ]
+
+
+def inventory_data() -> dict[str, Any]:
+    ports = discover_ports()
+    nordic = nrfjprog_inventory()
+    nrf_by_port = {entry["port"]: entry for entry in nordic if entry.get("port")}
+    for port in ports:
+        if proof := nrf_by_port.get(port["port"]):
+            port["candidate_target"] = "nrf"
+            port["confidence"] = proof["confidence"]
+            port["requires_physical_confirmation"] = "false"
+            port["proof"] = proof
+    return {"preflight": preflight_data(), "ports": ports, "nrf_programmers": nordic}
+
+
+def preflight(_args: argparse.Namespace) -> int:
+    print(json.dumps(preflight_data(), indent=2, sort_keys=True))
+    return 0
+
+
+def inventory(_args: argparse.Namespace) -> int:
+    print(json.dumps(inventory_data(), indent=2, sort_keys=True))
+    return 0
+
+
+def port_signature(port: dict[str, str]) -> str:
+    return "|".join(port.get(key, "") for key in ("port", "description", "aliases"))
+
+
+def watch_ports(args: argparse.Namespace) -> int:
+    observed: dict[str, dict[str, str]] = {}
+    events: list[dict[str, Any]] = []
+    deadline = time.monotonic() + args.seconds
+    initial = {port_signature(port): port for port in discover_ports()}
+    previous = initial
+    observed.update(initial)
+    while time.monotonic() < deadline:
+        time.sleep(args.interval)
+        current = {port_signature(port): port for port in discover_ports()}
+        for signature in sorted(current.keys() - previous.keys()):
+            port = current[signature]
+            events.append({"event": "connected", "port": port, "at": time.time()})
+            observed[signature] = port
+        for signature in sorted(previous.keys() - current.keys()):
+            events.append({"event": "disconnected", "port": previous[signature], "at": time.time()})
+        previous = current
+    changed = sorted({str(event["port"].get("port", "")) for event in events})
+    print(json.dumps({"duration_seconds": args.seconds, "events": events, "changed_ports": changed, "automatic_selection": False}, indent=2, sort_keys=True))
+    return 0
+
+
+def parse_esptool_chip(output: str) -> str:
+    chip_patterns = (
+        r"Chip type:\s+([^\r\n]+)",
+        r"Detecting chip type\.\.\.\s+([^\r\n]+)",
+        r"Chip is\s+([^\r\n]+)",
+    )
+    match = next((found for pattern in chip_patterns if (found := re.search(pattern, output, re.IGNORECASE))), None)
+    return match.group(1).strip() if match else ""
+
+
+def probe_esp(args: argparse.Namespace) -> int:
+    if not args.allow_reset:
+        print("ESP bootloader probing toggles reset/boot lines and requires --allow-reset after explicit confirmation.", file=sys.stderr)
+        return 4
+    command = find_esptool()
+    if not command:
+        print("esptool is unavailable; run preflight and install/configure ESP-IDF tooling first.", file=sys.stderr)
+        return 5
+    result = run_command([*command, "--port", args.port, "--baud", str(args.baud), "chip-id"], 30)
+    output = (result.stdout + "\n" + result.stderr).strip()
+    chip = parse_esptool_chip(output)
+    success = result.returncode == 0 and bool(chip)
+    print(json.dumps({
+        "port": args.port,
+        "success": success,
+        "chip": chip,
+        "confidence": "deterministic" if success else "unverified",
+        "requires_physical_confirmation": not success,
+        "output": output,
+    }, indent=2, sort_keys=True))
+    return 0 if success else 6
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     subcommands = result.add_subparsers(dest="command", required=True)
@@ -240,6 +452,18 @@ def parser() -> argparse.ArgumentParser:
     device_parser.add_argument("--enabled", action="store_true")
     device_parser.add_argument("--replace", action="store_true")
     device_parser.set_defaults(handler=set_device)
+
+    subcommands.add_parser("preflight", help="check installed hardware tools without changing devices").set_defaults(handler=preflight)
+    subcommands.add_parser("inventory", help="classify connected hardware and safe read-only evidence").set_defaults(handler=inventory)
+    watch = subcommands.add_parser("watch-ports", help="record one unplug/replug window without selecting a port")
+    watch.add_argument("--seconds", type=float, default=60.0)
+    watch.add_argument("--interval", type=float, default=0.25)
+    watch.set_defaults(handler=watch_ports)
+    probe = subcommands.add_parser("probe-esp", help="probe one explicitly selected ESP bootloader port")
+    probe.add_argument("--port", required=True)
+    probe.add_argument("--baud", type=int, default=115200)
+    probe.add_argument("--allow-reset", action="store_true")
+    probe.set_defaults(handler=probe_esp)
     return result
 
 
