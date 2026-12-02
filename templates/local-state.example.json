@@ -1,13 +1,29 @@
 {
-  "version": 1,
+  "version": 2,
+  "devices": {
+    "<device-id>": {
+      "target": "esp32",
+      "board": "<board-name>",
+      "description": "<optional non-sensitive description>",
+      "capabilities": [
+        "flash-uart",
+        "monitor",
+        "ciot-uart",
+        "http",
+        "mqtt",
+        "ota"
+      ],
+      "enabled": true
+    }
+  },
   "profiles": {
-    "esp32": {
+    "esp32:runtime": {
       "serial": {
         "port": "<explicitly selected port>",
         "baud": "<explicitly selected baud rate>"
       }
     },
-    "nrf52": {
+    "nrf52-pca10040:runtime": {
       "serial": {
         "port": "<explicitly selected port>",
         "baud": "<explicitly selected baud rate>"

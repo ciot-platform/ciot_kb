@@ -70,6 +70,50 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 3)
         self.assertEqual(replaced.returncode, 0)
 
+    def test_device_inventory_is_saved_and_listed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            saved = self.run_tool(
+                state_path,
+                "set-device",
+                "--id",
+                "bench-esp32",
+                "--target",
+                "esp32",
+                "--board",
+                "devkit",
+                "--capability",
+                "flash-uart",
+                "--capability",
+                "ota",
+                "--enabled",
+            )
+            listed = self.run_tool(state_path, "list")
+        self.assertEqual(saved.returncode, 0)
+        self.assertEqual(listed.returncode, 0)
+        state = json.loads(listed.stdout)
+        self.assertEqual(state["version"], 2)
+        self.assertEqual(state["devices"]["bench-esp32"]["target"], "esp32")
+        self.assertTrue(state["devices"]["bench-esp32"]["enabled"])
+
+    def test_device_reconfiguration_requires_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            command = [
+                "set-device",
+                "--id",
+                "bench-nrf",
+                "--target",
+                "nrf52-pca10040",
+                "--board",
+                "PCA10040",
+            ]
+            self.run_tool(state_path, *command)
+            refused = self.run_tool(state_path, *command)
+            replaced = self.run_tool(state_path, *command, "--replace")
+        self.assertEqual(refused.returncode, 3)
+        self.assertEqual(replaced.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

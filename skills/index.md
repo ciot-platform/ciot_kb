@@ -12,5 +12,6 @@ Project skills are stored in `.github/skills/`. Load the narrowest skill needed 
 - `ciot-device-mqtt`: interact with a CIOT MQTT client.
 - `ciot-ota-update`: perform supported ESP32 OTA updates.
 - `ciot-nrf-dfu`: perform nRF52 DFU as a distinct update flow.
+- `ciot-lab-setup`: collect the user's available hardware inventory and populate local target/serial profiles.
 
 All skills are English-first, source-indexed, and subject to the serial-port and destructive-operation policies.
