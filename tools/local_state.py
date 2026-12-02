@@ -19,7 +19,6 @@ from typing import Any
 
 USB_IDENTITIES = {
     ("1366", "1025"): ("segger-jlink", "deterministic", "segger-jlink"),
-    ("1366", "1061"): ("segger-jlink-ob", "deterministic", "segger-jlink"),
     ("1915", "520F"): ("nordic-usb-interface", "deterministic", "nrf"),
     ("1915", "521F"): ("nordic-usb-interface", "deterministic", "nrf"),
     ("1915", "C00A"): ("nordic-connectivity", "deterministic", "nrf"),
@@ -27,18 +26,7 @@ USB_IDENTITIES = {
     ("1A86", "7523"): ("wch-ch340", "inferred", "esp-family"),
 }
 
-ALLOWED_TARGETS = {
-    "esp32",
-    "esp8266",
-    "nrf",
-    "nrf51",
-    "nrf52-pca10040",
-    "nrf52840",
-    "nrf52840-pca10059",
-    "windows",
-    "linux",
-    "wsl",
-}
+ALLOWED_TARGETS = {"esp32", "esp8266", "nrf52-pca10040", "nrf51", "nrf", "windows", "linux", "wsl"}
 ALLOWED_CAPABILITIES = {
     "build",
     "run",
@@ -66,15 +54,18 @@ def state_path() -> Path:
 
 def load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return {"version": 2, "profiles": {}, "devices": {}}
+        return {"version": 2, "profiles": {}, "devices": {}, "endpoints": {}}
     with path.open("r", encoding="utf-8") as stream:
         state = json.load(stream)
     if state.get("version") == 1 and isinstance(state.get("profiles"), dict):
-        return {"version": 2, "profiles": state["profiles"], "devices": {}}
+        return {"version": 2, "profiles": state["profiles"], "devices": {}, "endpoints": {}}
     if state.get("version") != 2 or not isinstance(state.get("profiles"), dict) or not isinstance(
         state.get("devices"), dict
     ):
         raise ValueError(f"Unsupported state schema in {path}")
+    state.setdefault("endpoints", {})
+    if not isinstance(state["endpoints"], dict):
+        raise ValueError(f"Unsupported endpoints schema in {path}")
     return state
 
 
@@ -243,7 +234,18 @@ def set_profile(args: argparse.Namespace) -> int:
     if key in state["profiles"] and not args.replace:
         print(f"Profile {key} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
         return 3
-    state["profiles"][key] = {"serial": {"port": args.port, "baud": args.baud}}
+    serial = {"port": args.port, "baud": args.baud}
+    if args.protocol:
+        serial["protocol"] = args.protocol
+    if args.parity:
+        serial["parity"] = args.parity
+    if args.data_bits:
+        serial["data_bits"] = args.data_bits
+    if args.stop_bits:
+        serial["stop_bits"] = args.stop_bits
+    if args.server_id is not None:
+        serial["server_id"] = args.server_id
+    state["profiles"][key] = {"serial": serial}
     save_state(path, state)
     print(f"Saved confirmed serial selection for {key} at {path}.")
     return 0
@@ -271,6 +273,29 @@ def set_device(args: argparse.Namespace) -> int:
     }
     save_state(path, state)
     print(f"Saved confirmed device inventory entry {device_id} at {path}.")
+    return 0
+
+
+def set_endpoint(args: argparse.Namespace) -> int:
+    path = state_path()
+    state = load_state(path)
+    key = profile_key(args.target, args.profile)
+    if args.protocol not in {"http", "mqtt"}:
+        raise ValueError(f"Unsupported endpoint protocol: {args.protocol}")
+    if key in state["endpoints"] and not args.replace:
+        print(f"Endpoint {key} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
+        return 3
+    endpoint: dict[str, Any] = {
+        "protocol": args.protocol,
+        "host": args.host,
+        "path": args.path,
+        "requires": args.requires,
+    }
+    if args.port is not None:
+        endpoint["port"] = args.port
+    state["endpoints"][key] = endpoint
+    save_state(path, state)
+    print(f"Saved confirmed endpoint {key} at {path}.")
     return 0
 
 
@@ -322,7 +347,7 @@ def preflight_data() -> dict[str, Any]:
     }
 
 
-def nrfjprog_inventory() -> list[dict[str, Any]]:
+def nrfjprog_inventory() -> list[dict[str, str]]:
     executable = command_path("nrfjprog")
     if not executable:
         return []
@@ -330,13 +355,11 @@ def nrfjprog_inventory() -> list[dict[str, Any]]:
     serials = re.findall(r"serial number:\s*(\d+)", expanded.stdout)
     com_result = run_command([executable, "--com"])
     version_result = run_command([executable, "--deviceversion"])
-    com_map: dict[str, list[dict[str, str]]] = {}
-    for line in com_result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].upper().startswith("COM"):
-            com_map.setdefault(parts[0], []).append(
-                {"port": parts[1], "channel": " ".join(parts[2:]) or "unknown"}
-            )
+    com_map = {
+        parts[0]: parts[1]
+        for line in com_result.stdout.splitlines()
+        if len(parts := line.split()) >= 2 and parts[0].isdigit() and parts[1].upper().startswith("COM")
+    }
     version_map = {
         parts[0]: " ".join(parts[2:])
         for line in version_result.stdout.splitlines()
@@ -346,7 +369,7 @@ def nrfjprog_inventory() -> list[dict[str, Any]]:
         {
             "programmer": "J-Link",
             "serial": serial,
-            "ports": com_map.get(serial, []),
+            "port": com_map.get(serial, ""),
             "device": version_map.get(serial, "UNKNOWN"),
             "confidence": "deterministic" if version_map.get(serial, "UNKNOWN") != "UNKNOWN" else "partial",
             "source": "nrfjprog --ids/--com/--deviceversion",
@@ -358,12 +381,7 @@ def nrfjprog_inventory() -> list[dict[str, Any]]:
 def inventory_data() -> dict[str, Any]:
     ports = discover_ports()
     nordic = nrfjprog_inventory()
-    nrf_by_port = {
-        com["port"]: entry
-        for entry in nordic
-        for com in entry.get("ports", [])
-        if com.get("port")
-    }
+    nrf_by_port = {entry["port"]: entry for entry in nordic if entry.get("port")}
     for port in ports:
         if proof := nrf_by_port.get(port["port"]):
             port["candidate_target"] = "nrf"
@@ -459,6 +477,11 @@ def parser() -> argparse.ArgumentParser:
     set_parser.add_argument("--profile", default="runtime")
     set_parser.add_argument("--port", required=True)
     set_parser.add_argument("--baud", required=True, type=int)
+    set_parser.add_argument("--protocol")
+    set_parser.add_argument("--parity", choices=("none", "odd", "even"))
+    set_parser.add_argument("--data-bits", type=int)
+    set_parser.add_argument("--stop-bits", type=float)
+    set_parser.add_argument("--server-id", type=int)
     set_parser.add_argument("--replace", action="store_true")
     set_parser.set_defaults(handler=set_profile)
 
@@ -472,6 +495,17 @@ def parser() -> argparse.ArgumentParser:
     device_parser.add_argument("--replace", action="store_true")
     device_parser.set_defaults(handler=set_device)
 
+    endpoint_parser = subcommands.add_parser("set-endpoint", help="save one interface-specific network endpoint")
+    endpoint_parser.add_argument("--target", required=True)
+    endpoint_parser.add_argument("--profile", required=True)
+    endpoint_parser.add_argument("--protocol", required=True, choices=("http", "mqtt"))
+    endpoint_parser.add_argument("--host", required=True)
+    endpoint_parser.add_argument("--path", default="")
+    endpoint_parser.add_argument("--port", type=int)
+    endpoint_parser.add_argument("--requires", default="")
+    endpoint_parser.add_argument("--replace", action="store_true")
+    endpoint_parser.set_defaults(handler=set_endpoint)
+
     subcommands.add_parser("preflight", help="check installed hardware tools without changing devices").set_defaults(handler=preflight)
     subcommands.add_parser("inventory", help="classify connected hardware and safe read-only evidence").set_defaults(handler=inventory)
     watch = subcommands.add_parser("watch-ports", help="record one unplug/replug window without selecting a port")
@@ -483,28 +517,7 @@ def parser() -> argparse.ArgumentParser:
     probe.add_argument("--baud", type=int, default=115200)
     probe.add_argument("--allow-reset", action="store_true")
     probe.set_defaults(handler=probe_esp)
-    remove_parser = subcommands.add_parser("remove-profile", help="remove one profile after explicit user request")
-    remove_parser.add_argument("--target", required=True)
-    remove_parser.add_argument("--profile", default="runtime")
-    remove_parser.add_argument("--confirm", action="store_true")
-    remove_parser.set_defaults(handler=remove_profile)
     return result
-
-
-def remove_profile(args: argparse.Namespace) -> int:
-    if not args.confirm:
-        print("Profile removal requires --confirm after an explicit user request.", file=sys.stderr)
-        return 4
-    path = state_path()
-    state = load_state(path)
-    key = profile_key(args.target, args.profile)
-    if key not in state["profiles"]:
-        print(f"Profile {key} does not exist.", file=sys.stderr)
-        return 2
-    del state["profiles"][key]
-    save_state(path, state)
-    print(f"Removed explicitly selected profile {key} from {path}.")
-    return 0
 
 
 def main() -> int:

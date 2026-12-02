@@ -159,26 +159,6 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(jlink["confidence"], "deterministic")
         self.assertEqual(jlink["requires_physical_confirmation"], "false")
 
-    def test_jlink_ob_identity_is_deterministic(self) -> None:
-        from tools.local_state import classify_port
-
-        result = classify_port({"port": "TEST", "name": "JLink", "description": "USB\\VID_1366&PID_1061"})
-        self.assertEqual(result["identity"], "segger-jlink-ob")
-        self.assertEqual(result["requires_physical_confirmation"], "false")
-
-    def test_profile_removal_requires_confirmation(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            state_path = Path(directory) / "state.json"
-            self.run_tool(
-                state_path, "set", "--target", "esp32", "--port", "candidate", "--baud", "115200"
-            )
-            refused = self.run_tool(state_path, "remove-profile", "--target", "esp32")
-            removed = self.run_tool(state_path, "remove-profile", "--target", "esp32", "--confirm")
-            missing = self.run_tool(state_path, "get", "--target", "esp32")
-        self.assertEqual(refused.returncode, 4)
-        self.assertEqual(removed.returncode, 0)
-        self.assertEqual(missing.returncode, 2)
-
     def test_esptool_current_output_is_parsed(self) -> None:
         from tools.local_state import parse_esptool_chip
 
@@ -189,6 +169,80 @@ class LocalStateTests(unittest.TestCase):
         from tools.local_state import parse_esptool_chip
 
         self.assertEqual(parse_esptool_chip("Chip is ESP32-D0WD\n"), "ESP32-D0WD")
+
+    def test_endpoint_is_saved_without_becoming_a_global_route(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            saved = self.run_tool(
+                state_path,
+                "set-endpoint",
+                "--target",
+                "esp32",
+                "--profile",
+                "test-http",
+                "--protocol",
+                "http",
+                "--host",
+                "192.0.2.1",
+                "--path",
+                "/v3/test",
+                "--requires",
+                "connected to device AP",
+            )
+            listed = self.run_tool(state_path, "list")
+        self.assertEqual(saved.returncode, 0)
+        endpoint = json.loads(listed.stdout)["endpoints"]["esp32:test-http"]
+        self.assertEqual(endpoint["path"], "/v3/test")
+        self.assertEqual(endpoint["requires"], "connected to device AP")
+
+    def test_endpoint_reconfiguration_requires_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            command = [
+                "set-endpoint",
+                "--target",
+                "esp32",
+                "--profile",
+                "test-http",
+                "--protocol",
+                "http",
+                "--host",
+                "192.0.2.1",
+            ]
+            self.run_tool(state_path, *command)
+            refused = self.run_tool(state_path, *command)
+            replaced = self.run_tool(state_path, *command, "--replace")
+        self.assertEqual(refused.returncode, 3)
+        self.assertEqual(replaced.returncode, 0)
+
+    def test_protocol_specific_serial_settings_are_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            saved = self.run_tool(
+                state_path,
+                "set",
+                "--target",
+                "windows",
+                "--profile",
+                "modbus",
+                "--port",
+                "COM50",
+                "--baud",
+                "115200",
+                "--protocol",
+                "modbus-rtu",
+                "--parity",
+                "none",
+                "--data-bits",
+                "8",
+                "--stop-bits",
+                "1",
+                "--server-id",
+                "1",
+            )
+            loaded = self.run_tool(state_path, "get", "--target", "windows", "--profile", "modbus")
+        self.assertEqual(saved.returncode, 0)
+        self.assertEqual(json.loads(loaded.stdout)["serial"]["server_id"], 1)
 
 
 if __name__ == "__main__":
