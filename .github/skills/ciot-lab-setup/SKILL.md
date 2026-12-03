@@ -17,16 +17,18 @@ The versioned `templates/local-state.example.json` is documentation only. Never 
 1. Check the local state with `tools/local_state.py list` and report existing entries without exposing credentials.
 2. Run `tools/local_state.py preflight` on the current host. If nRF, J-Link, ESP-IDF, or esptool is required but unavailable, report the missing tool and obtain approval before installation. Do not install silently.
 3. Run `tools/local_state.py inventory`. It must produce a preliminary map with `deterministic`, `partial`, `inferred`, or `unverified` confidence for every candidate.
-4. Treat exact J-Link/PCA mapping from read-only `nrfjprog` queries as deterministic. Treat known Nordic official USB identities as deterministic hardware-interface identities, but do not claim an exact board target unless a target query proves it.
-5. Treat generic CP210x, CH340, and other common converters as inferred, even when the VID/PID is familiar.
-6. For an inferred ESP candidate, offer one `probe-esp --port <candidate> --allow-reset` command only after the user explicitly confirms the temporary reset/bootline toggle. A successful bootloader response is deterministic; a busy or failed port remains unverified.
-7. Do not reset, erase, flash, or update during preliminary setup. The ESP probe is read-only except for the explicitly approved reset/boot transition.
-8. Run one `watch-ports` window for all remaining inferred candidates. Ask the user to disconnect and reconnect the unidentified boards sequentially. The skill records all events and changes; it does not select a port by itself.
-9. Present the event sequence and ask the user to confirm each board-to-port mapping. Only confirmed mappings are persisted.
-10. Save device inventory with `set-device` and each confirmed serial profile with `set`.
-11. Never replace existing inventory or profiles unless the user explicitly requests reconfiguration; use `--replace` only then.
-12. Re-read the state and summarize deterministic, probe-verified, physically confirmed, and still-unverified entries.
-13. Proceed to build or hardware operations only after the user approves those separate state-changing steps.
+4. Before any use, resolve the logical device ID and run `tools/local_state.py check-device --id <id> --operation <task>`. Protected or disabled devices are hard stops.
+5. Offer `protect-device` for gateways, production hardware, recovery-sensitive boards, or programmer connections reserved for those boards. Prefer enabled, unprotected disposable dongles for AI validation.
+6. Treat exact J-Link/PCA mapping from read-only `nrfjprog` queries as deterministic. Treat known Nordic official USB identities as deterministic hardware-interface identities, but do not claim an exact board target unless a target query proves it.
+7. Treat generic CP210x, CH340, and other common converters as inferred, even when the VID/PID is familiar.
+8. For an inferred ESP candidate, offer one `probe-esp --port <candidate> --allow-reset` command only after the user explicitly confirms the temporary reset/bootline toggle. A successful bootloader response is deterministic; a busy or failed port remains unverified.
+9. Do not reset, erase, flash, or update during preliminary setup. The ESP probe is read-only except for the explicitly approved reset/boot transition.
+10. Run one `watch-ports` window for all remaining inferred candidates. Ask the user to disconnect and reconnect the unidentified boards sequentially. The skill records all events and changes; it does not select a port by itself.
+11. Present the event sequence and ask the user to confirm each board-to-port mapping. Only confirmed mappings are persisted.
+12. Save device inventory with `set-device` and each confirmed serial profile with `set`.
+13. Never replace existing inventory or profiles unless the user explicitly requests reconfiguration; use `--replace` only then.
+14. Re-read the state and summarize deterministic, probe-verified, physically confirmed, and still-unverified entries.
+15. Proceed to build or hardware operations only after the user approves those separate state-changing steps.
 
 ## Confidence policy
 

@@ -20,6 +20,7 @@ The probe starts at interface `0` and requests CIOT Core info. The position of e
 4. Close monitors and firmware tools that already own the selected transport.
 5. Confirm framing from the target: this MVP mapper uses CIOT-S framing (`{`, uint16 little-endian payload size, protobuf payload, `}`).
 6. Keep this workflow read-only. Do not send interface config payloads, stop/restart commands, OTA, DFU, or save/delete config requests.
+7. Resolve the logical device ID and run `check-device` for operation `map`. Stop if disabled or protected; do not probe a replacement port.
 
 ## Procedure
 

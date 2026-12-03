@@ -13,7 +13,9 @@
         "mqtt",
         "ota"
       ],
-      "enabled": true
+      "enabled": true,
+      "protected": true,
+      "protection_reason": "<why this device must not be used by AI sessions>"
     }
   },
   "profiles": {

@@ -35,6 +35,7 @@ Name the symbol and link to the canonical `.proto`, `.h`, `.c`, CMake, Make, or 
 
 ## Start here
 
+- [Lab protection for AI sessions](docs/workflows/lab-protection.md)
 - [KB index](docs/index.md)
 - [KB authoring policy](docs/policies.md)
 - [Capability matrix](docs/capabilities.md)

@@ -270,6 +270,8 @@ def set_device(args: argparse.Namespace) -> int:
         "description": args.description or "",
         "capabilities": capabilities,
         "enabled": args.enabled,
+        "protected": False,
+        "protection_reason": "",
     }
     save_state(path, state)
     print(f"Saved confirmed device inventory entry {device_id} at {path}.")
@@ -299,39 +301,53 @@ def set_endpoint(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_command(command: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+def set_device_protection(args: argparse.Namespace) -> int:
+    if args.protect == args.unprotect:
+        raise ValueError("Specify exactly one of --protect or --unprotect")
+    path = state_path()
+    state = load_state(path)
+    device_id = validate_name(args.id, "device id")
+    device = state["devices"].get(device_id)
+    if device is None:
+        raise ValueError(f"Unknown device id: {device_id}")
+    if args.unprotect and not args.confirm:
+        print("Unprotecting a device requires --confirm after an explicit user request.", file=sys.stderr)
+        return 4
+    device["protected"] = args.protect
+    device["protection_reason"] = args.reason if args.protect else ""
+    save_state(path, state)
+    state_name = "protected" if args.protect else "unprotected"
+    print(f"Device {device_id} is now {state_name} at {path}.")
+    return 0
 
 
-def command_path(name: str) -> str | None:
-    return shutil.which(name)
+def check_device(args: argparse.Namespace) -> int:
+    state = load_state(state_path())
+    device_id = validate_name(args.id, "device id")
+    device = state["devices"].get(device_id)
+    if device is None:
+        print(f"Unknown device id: {device_id}", file=sys.stderr)
+        return 2
+    if not device.get("enabled", False):
+        print(f"BLOCKED: device {device_id} is disabled for AI sessions.", file=sys.stderr)
+        return 4
+    if device.get("protected", False):
+        reason = device.get("protection_reason", "") or "protected by user"
+        print(f"BLOCKED: device {device_id} is protected ({reason}).", file=sys.stderr)
+        return 4
+    print(json.dumps({"allowed": True, "device": device_id, "operation": args.operation}, sort_keys=True))
+    return 0
 
 
-def find_esptool() -> list[str] | None:
-    if path := command_path("esptool.py"):
-        return [path]
-    if path := command_path("esptool"):
-        return [path]
-    if os.name == "nt":
-        for pattern in (r"C:\Espressif\tools\python\*\venv\Scripts\python.exe",):
-            for python_path in sorted(Path("C:/").glob(pattern[3:]), reverse=True):
-                probe = run_command([str(python_path), "-m", "esptool", "version"], 5)
-                if probe.returncode == 0:
-                    return [str(python_path), "-m", "esptool"]
-    return None
-
-
-def find_idf_py() -> str | None:
-    if path := command_path("idf.py"):
-        return path
-    if idf_path := os.environ.get("IDF_PATH"):
-        candidate = Path(idf_path) / "tools" / "idf.py"
-        if candidate.exists():
-            return str(candidate)
-    if os.name == "nt":
-        for candidate in sorted(Path("C:/").glob("esp/*/esp-idf/tools/idf.py"), reverse=True):
-            return str(candidate)
-    return None
+def list_available(_args: argparse.Namespace) -> int:
+    state = load_state(state_path())
+    result = {
+        key: value
+        for key, value in state["devices"].items()
+        if value.get("enabled", False) and not value.get("protected", False)
+    }
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
 
 
 def preflight_data() -> dict[str, Any]:
@@ -506,6 +522,20 @@ def parser() -> argparse.ArgumentParser:
     endpoint_parser.add_argument("--replace", action="store_true")
     endpoint_parser.set_defaults(handler=set_endpoint)
 
+    protect_parser = subcommands.add_parser("protect-device", help="protect or unprotect a device from AI sessions")
+    protect_parser.add_argument("--id", required=True)
+    protect_parser.add_argument("--protect", action="store_true")
+    protect_parser.add_argument("--unprotect", action="store_true")
+    protect_parser.add_argument("--reason", default="reserved by user")
+    protect_parser.add_argument("--confirm", action="store_true")
+    protect_parser.set_defaults(handler=set_device_protection)
+
+    check_parser = subcommands.add_parser("check-device", help="check whether AI may use one device")
+    check_parser.add_argument("--id", required=True)
+    check_parser.add_argument("--operation", required=True)
+    check_parser.set_defaults(handler=check_device)
+
+    subcommands.add_parser("list-available", help="list enabled, unprotected devices usable by AI sessions").set_defaults(handler=list_available)
     subcommands.add_parser("preflight", help="check installed hardware tools without changing devices").set_defaults(handler=preflight)
     subcommands.add_parser("inventory", help="classify connected hardware and safe read-only evidence").set_defaults(handler=inventory)
     watch = subcommands.add_parser("watch-ports", help="record one unplug/replug window without selecting a port")

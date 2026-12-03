@@ -244,6 +244,51 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(saved.returncode, 0)
         self.assertEqual(json.loads(loaded.stdout)["serial"]["server_id"], 1)
 
+    def test_protected_device_is_blocked_for_ai(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.run_tool(
+                state_path,
+                "set-device",
+                "--id",
+                "gateway",
+                "--target",
+                "esp32",
+                "--board",
+                "reserved gateway",
+                "--capability",
+                "monitor",
+                "--enabled",
+            )
+            protected = self.run_tool(
+                state_path,
+                "protect-device",
+                "--id",
+                "gateway",
+                "--protect",
+                "--reason",
+                "production device",
+            )
+            blocked = self.run_tool(state_path, "check-device", "--id", "gateway", "--operation", "flash")
+            available = self.run_tool(state_path, "list-available")
+        self.assertEqual(protected.returncode, 0)
+        self.assertEqual(blocked.returncode, 4)
+        self.assertNotIn("gateway", json.loads(available.stdout))
+
+    def test_unprotect_requires_explicit_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.run_tool(
+                state_path, "set-device", "--id", "dongle", "--target", "nrf", "--board", "test dongle", "--enabled"
+            )
+            self.run_tool(state_path, "protect-device", "--id", "dongle", "--protect")
+            refused = self.run_tool(state_path, "protect-device", "--id", "dongle", "--unprotect")
+            allowed = self.run_tool(
+                state_path, "protect-device", "--id", "dongle", "--unprotect", "--confirm"
+            )
+        self.assertEqual(refused.returncode, 4)
+        self.assertEqual(allowed.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
