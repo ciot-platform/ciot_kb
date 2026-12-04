@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
@@ -321,6 +322,48 @@ def set_device_protection(args: argparse.Namespace) -> int:
     return 0
 
 
+def protected_port_owner(state: dict[str, Any], port: dict[str, str]) -> tuple[str, dict[str, Any]] | None:
+    """Return the protected device bound to this exact USB instance, if any."""
+    description = port.get("description", "")
+    if not description:
+        return None
+    for device_id, device in state.get("devices", {}).items():
+        identities = device.get("usb_instance_ids", [])
+        if device.get("protected", False) and description in identities:
+            return device_id, device
+    return None
+
+
+def device_port_matches(device: dict[str, Any], port: dict[str, str]) -> bool:
+    identities = device.get("usb_instance_ids", [])
+    return not identities or port.get("description", "") in identities
+
+
+def bind_device(args: argparse.Namespace) -> int:
+    path = state_path()
+    state = load_state(path)
+    device_id = validate_name(args.id, "device id")
+    device = state["devices"].get(device_id)
+    if device is None:
+        print(f"Unknown device id: {device_id}", file=sys.stderr)
+        return 2
+    matches = [port for port in discover_ports() if port.get("port", "").upper() == args.port.upper()]
+    if not matches:
+        print(f"Port {args.port} is unavailable; no identity was bound.", file=sys.stderr)
+        return 2
+    description = matches[0].get("description", "")
+    if not description:
+        print(f"Port {args.port} has no stable instance identity; no identity was bound.", file=sys.stderr)
+        return 2
+    identities = list(device.get("usb_instance_ids", []))
+    if description not in identities:
+        identities.append(description)
+    device["usb_instance_ids"] = identities
+    save_state(path, state)
+    print(json.dumps({"bound": True, "device": device_id, "port": args.port, "usb_instance_id": description}, sort_keys=True))
+    return 0
+
+
 def check_device(args: argparse.Namespace) -> int:
     state = load_state(state_path())
     device_id = validate_name(args.id, "device id")
@@ -335,6 +378,20 @@ def check_device(args: argparse.Namespace) -> int:
         reason = device.get("protection_reason", "") or "protected by user"
         print(f"BLOCKED: device {device_id} is protected ({reason}).", file=sys.stderr)
         return 4
+    if args.port:
+        matches = [port for port in discover_ports() if port.get("port", "").upper() == args.port.upper()]
+        if not matches:
+            print(f"BLOCKED: selected port {args.port} is unavailable; no fallback is allowed.", file=sys.stderr)
+            return 2
+        owner = protected_port_owner(state, matches[0])
+        if owner is not None:
+            owner_id, owner_device = owner
+            reason = owner_device.get("protection_reason", "") or "protected by user"
+            print(f"BLOCKED: port {args.port} belongs to protected device {owner_id} ({reason}).", file=sys.stderr)
+            return 4
+        if not device_port_matches(device, matches[0]):
+            print(f"BLOCKED: port {args.port} does not match the bound identity for {device_id}.", file=sys.stderr)
+            return 4
     print(json.dumps({"allowed": True, "device": device_id, "operation": args.operation}, sort_keys=True))
     return 0
 
@@ -476,6 +533,38 @@ def probe_esp(args: argparse.Namespace) -> int:
     return 0 if success else 6
 
 
+def command_path(command: str) -> str:
+    """Return an executable path or an empty string when it is unavailable."""
+    return shutil.which(command) or ""
+
+
+def find_esptool() -> list[str] | None:
+    """Find an esptool command without installing or changing tools."""
+    for command in ("esptool.py", "esptool"):
+        executable = command_path(command)
+        if executable:
+            return [executable]
+    if importlib.util.find_spec("esptool") is None:
+        return None
+    return [sys.executable, "-m", "esptool"]
+
+
+def find_idf_py() -> str:
+    """Find ESP-IDF's idf.py entry point from PATH or IDF_PATH."""
+    executable = command_path("idf.py")
+    if executable:
+        return executable
+    idf_path = os.environ.get("IDF_PATH")
+    if not idf_path:
+        return ""
+    candidate = Path(idf_path) / "tools" / "idf.py"
+    return str(candidate) if candidate.is_file() else ""
+
+
+def run_command(command: list[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     subcommands = result.add_subparsers(dest="command", required=True)
@@ -533,7 +622,13 @@ def parser() -> argparse.ArgumentParser:
     check_parser = subcommands.add_parser("check-device", help="check whether AI may use one device")
     check_parser.add_argument("--id", required=True)
     check_parser.add_argument("--operation", required=True)
+    check_parser.add_argument("--port")
     check_parser.set_defaults(handler=check_device)
+
+    bind_parser = subcommands.add_parser("bind-device", help="bind one explicit current port USB identity to a device")
+    bind_parser.add_argument("--id", required=True)
+    bind_parser.add_argument("--port", required=True)
+    bind_parser.set_defaults(handler=bind_device)
 
     subcommands.add_parser("list-available", help="list enabled, unprotected devices usable by AI sessions").set_defaults(handler=list_available)
     subcommands.add_parser("preflight", help="check installed hardware tools without changing devices").set_defaults(handler=preflight)

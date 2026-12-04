@@ -289,6 +289,36 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 4)
         self.assertEqual(allowed.returncode, 0)
 
+    def test_preflight_reports_tool_availability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_tool(Path(directory) / "state.json", "preflight")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIn("host", report)
+        self.assertIn("tools", report)
+        self.assertTrue({"nrfjprog", "jlink", "esptool", "idf_py"} <= report["tools"].keys())
+
+    def test_protected_usb_identity_blocks_wrong_logical_device(self) -> None:
+        from tools.local_state import protected_port_owner, device_port_matches
+
+        state = {
+            "devices": {
+                "gateway": {
+                    "protected": True,
+                    "usb_instance_ids": [r"USB\VID_1915&PID_520F\protected-instance"],
+                },
+                "dongle": {
+                    "protected": False,
+                    "usb_instance_ids": [r"USB\VID_1915&PID_520F\dongle-instance"],
+                },
+            }
+        }
+        gateway_port = {"port": "TEST-PORT", "description": r"USB\VID_1915&PID_520F\protected-instance"}
+        owner = protected_port_owner(state, gateway_port)
+        self.assertIsNotNone(owner)
+        self.assertEqual(owner[0], "gateway")
+        self.assertFalse(device_port_matches(state["devices"]["dongle"], gateway_port))
+
 
 if __name__ == "__main__":
     unittest.main()
