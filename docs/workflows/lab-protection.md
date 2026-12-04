@@ -28,6 +28,8 @@ Bind a confirmed physical port identity to a device without changing protection:
 
 - `python tools/local_state.py bind-device --id <device-id> --port <confirmed-port>`
 
+Binding accepts the current serial node or its canonical `/dev/serial/by-id/...` alias on Linux. It stores the PnP instance ID on Windows or the stable by-id alias on Linux; generic driver names such as `cp210x` are not stable identities. Bind both new entries and any existing entries that do not yet contain `usb_instance_ids` before a port-aware operation. The command fails without changing state when no stable identity is available.
+
 Require an operation to be allowed before opening any transport:
 
 - `python tools/local_state.py check-device --id <device-id> --operation <operation> --port <confirmed-port>`
@@ -46,4 +48,4 @@ When several devices can satisfy a validation, prefer an enabled, unprotected de
 
 ## Port changes
 
-Protection follows the bound USB instance identities and logical device ID, not a COM number alone. `check-device --port` blocks a selected port when it belongs to a protected device even if the caller supplied a different, unprotected logical device ID. A port with a bound device mismatch is also blocked. If an operating system reassigns a protected device, bind the newly confirmed instance rather than inferring authorization.
+Protection follows the bound USB instance identities and logical device ID, not a COM number or Linux driver name alone. `check-device --port` blocks a selected port when it belongs to a protected device even if the caller supplied a different, unprotected logical device ID. An unbound logical device is never matched to a port, and a port with a bound device mismatch or no stable USB identity is blocked. If an operating system reassigns a protected device, bind the newly confirmed instance rather than inferring authorization.

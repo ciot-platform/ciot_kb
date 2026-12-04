@@ -17,7 +17,7 @@ The versioned `templates/local-state.example.json` is documentation only. Never 
 1. Check the local state with `tools/local_state.py list` and report existing entries without exposing credentials.
 2. Run `tools/local_state.py preflight` on the current host. If nRF, J-Link, ESP-IDF, or esptool is required but unavailable, report the missing tool and obtain approval before installation. Do not install silently.
 3. Run `tools/local_state.py inventory`. It must produce a preliminary map with `deterministic`, `partial`, `inferred`, or `unverified` confidence for every candidate.
-4. Before any use, resolve the logical device ID and run `tools/local_state.py check-device --id <id> --operation <task>`. Protected or disabled devices are hard stops.
+4. Before any use, resolve the logical device ID and run `tools/local_state.py check-device --id <id> --operation <task>`, adding `--port <confirmed-port>` before opening a serial transport. Protected, disabled, unbound, unavailable, or mismatched devices are hard stops.
 5. Offer `protect-device` for gateways, production hardware, recovery-sensitive boards, or programmer connections reserved for those boards. Prefer enabled, unprotected disposable dongles for AI validation.
 6. Treat exact J-Link/PCA mapping from read-only `nrfjprog` queries as deterministic. Treat known Nordic official USB identities as deterministic hardware-interface identities, but do not claim an exact board target unless a target query proves it.
 7. Treat generic CP210x, CH340, and other common converters as inferred, even when the VID/PID is familiar.
@@ -26,9 +26,10 @@ The versioned `templates/local-state.example.json` is documentation only. Never 
 10. Run one `watch-ports` window for all remaining inferred candidates. Ask the user to disconnect and reconnect the unidentified boards sequentially. The skill records all events and changes; it does not select a port by itself.
 11. Present the event sequence and ask the user to confirm each board-to-port mapping. Only confirmed mappings are persisted.
 12. Save device inventory with `set-device` and each confirmed serial profile with `set`.
-13. Never replace existing inventory or profiles unless the user explicitly requests reconfiguration; use `--replace` only then.
-14. Re-read the state and summarize deterministic, probe-verified, physically confirmed, and still-unverified entries.
-15. Proceed to build or hardware operations only after the user approves those separate state-changing steps.
+13. Bind every confirmed serial-capable device with `bind-device` after saving its profile. Repeat this step for existing entries that lack `usb_instance_ids`; port-aware checks must fail closed until the binding exists. Refuse binding when Linux has no `/dev/serial/by-id` identity or Windows has no PnP USB instance ID.
+14. Never replace existing inventory or profiles unless the user explicitly requests reconfiguration; use `--replace` only then.
+15. Re-read the state and summarize deterministic, probe-verified, physically confirmed, and still-unverified entries.
+16. Proceed to build or hardware operations only after the user approves those separate state-changing steps.
 
 ## Confidence policy
 

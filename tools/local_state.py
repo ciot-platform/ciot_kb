@@ -107,6 +107,7 @@ def classify_port(row: dict[str, str]) -> dict[str, str]:
     vid, pid = extract_usb_id(row.get("description", ""))
     result["vid"] = vid or ""
     result["pid"] = pid or ""
+    result["usb_instance_id"] = row.get("description", "") if (vid and pid) else ""
     identity = USB_IDENTITIES.get((vid or "", pid or ""))
     if identity:
         result["identity"] = identity[0]
@@ -128,14 +129,13 @@ def classify_port(row: dict[str, str]) -> dict[str, str]:
 
 def classify_linux_port(row: dict[str, str]) -> dict[str, str]:
     result = dict(row)
-    port = result.get("port", "")
+    aliases = [value for value in result.get("aliases", "").split(",") if value]
+    result["usb_instance_id"] = aliases[0] if aliases else ""
     description = result.get("description", "")
     result["confidence"] = "inferred"
-    result["identity"] = "serial-node"
+    result["identity"] = description or "serial-node"
     result["candidate_target"] = "unknown"
     result["requires_physical_confirmation"] = "true"
-    if result.get("aliases") or "cdc_acm" in description.lower() or "cp210x" in description.lower():
-        result["identity"] = description or "usb-serial"
     return result
 
 
@@ -201,6 +201,7 @@ def discover_linux_ports(dev_path: Path) -> list[dict[str, str]]:
                     "name": path.name,
                     "description": driver,
                     "aliases": ",".join(sorted(aliases_for_port)),
+                    "usb_instance_id": sorted(aliases_for_port)[0] if aliases_for_port else "",
                     "wsl": "true" if "microsoft" in platform.release().lower() else "false",
                 }
             )
@@ -322,21 +323,50 @@ def set_device_protection(args: argparse.Namespace) -> int:
     return 0
 
 
+def port_references(port: dict[str, str]) -> list[str]:
+    aliases = [value for value in port.get("aliases", "").split(",") if value]
+    return [port.get("port", ""), *aliases]
+
+
+def normalized_port_path(value: str) -> str:
+    expanded = os.path.expanduser(value)
+    normalized = os.path.normcase(os.path.normpath(expanded))
+    if os.sep in value or (os.altsep and os.altsep in value):
+        return os.path.normcase(os.path.realpath(normalized))
+    return normalized
+
+
+def port_matches_path(port: dict[str, str], selected: str) -> bool:
+    selected_path = normalized_port_path(selected)
+    return any(normalized_port_path(value) == selected_path for value in port_references(port) if value)
+
+
+def port_usb_identity(port: dict[str, str]) -> str:
+    identity = port.get("usb_instance_id", "")
+    if identity:
+        return identity
+    description = port.get("description", "")
+    if extract_usb_id(description) != (None, None):
+        return description
+    return ""
+
+
 def protected_port_owner(state: dict[str, Any], port: dict[str, str]) -> tuple[str, dict[str, Any]] | None:
     """Return the protected device bound to this exact USB instance, if any."""
-    description = port.get("description", "")
-    if not description:
+    identity = port_usb_identity(port)
+    if not identity:
         return None
     for device_id, device in state.get("devices", {}).items():
         identities = device.get("usb_instance_ids", [])
-        if device.get("protected", False) and description in identities:
+        if device.get("protected", False) and identity in identities:
             return device_id, device
     return None
 
 
 def device_port_matches(device: dict[str, Any], port: dict[str, str]) -> bool:
     identities = device.get("usb_instance_ids", [])
-    return not identities or port.get("description", "") in identities
+    identity = port_usb_identity(port)
+    return bool(identity) and bool(identities) and identity in identities
 
 
 def bind_device(args: argparse.Namespace) -> int:
@@ -347,20 +377,20 @@ def bind_device(args: argparse.Namespace) -> int:
     if device is None:
         print(f"Unknown device id: {device_id}", file=sys.stderr)
         return 2
-    matches = [port for port in discover_ports() if port.get("port", "").upper() == args.port.upper()]
+    matches = [port for port in discover_ports() if port_matches_path(port, args.port)]
     if not matches:
         print(f"Port {args.port} is unavailable; no identity was bound.", file=sys.stderr)
         return 2
-    description = matches[0].get("description", "")
-    if not description:
-        print(f"Port {args.port} has no stable instance identity; no identity was bound.", file=sys.stderr)
+    identity = port_usb_identity(matches[0])
+    if not identity:
+        print(f"Port {args.port} has no stable USB instance identity; no identity was bound.", file=sys.stderr)
         return 2
     identities = list(device.get("usb_instance_ids", []))
-    if description not in identities:
-        identities.append(description)
+    if identity not in identities:
+        identities.append(identity)
     device["usb_instance_ids"] = identities
     save_state(path, state)
-    print(json.dumps({"bound": True, "device": device_id, "port": args.port, "usb_instance_id": description}, sort_keys=True))
+    print(json.dumps({"bound": True, "device": device_id, "port": args.port, "usb_instance_id": identity}, sort_keys=True))
     return 0
 
 
@@ -379,10 +409,13 @@ def check_device(args: argparse.Namespace) -> int:
         print(f"BLOCKED: device {device_id} is protected ({reason}).", file=sys.stderr)
         return 4
     if args.port:
-        matches = [port for port in discover_ports() if port.get("port", "").upper() == args.port.upper()]
+        matches = [port for port in discover_ports() if port_matches_path(port, args.port)]
         if not matches:
             print(f"BLOCKED: selected port {args.port} is unavailable; no fallback is allowed.", file=sys.stderr)
             return 2
+        if not port_usb_identity(matches[0]):
+            print(f"BLOCKED: port {args.port} has no stable USB instance identity; bind-device is required.", file=sys.stderr)
+            return 4
         owner = protected_port_owner(state, matches[0])
         if owner is not None:
             owner_id, owner_device = owner
@@ -390,7 +423,10 @@ def check_device(args: argparse.Namespace) -> int:
             print(f"BLOCKED: port {args.port} belongs to protected device {owner_id} ({reason}).", file=sys.stderr)
             return 4
         if not device_port_matches(device, matches[0]):
-            print(f"BLOCKED: port {args.port} does not match the bound identity for {device_id}.", file=sys.stderr)
+            if not device.get("usb_instance_ids"):
+                print(f"BLOCKED: device {device_id} is not bound to a USB instance; run bind-device first.", file=sys.stderr)
+            else:
+                print(f"BLOCKED: port {args.port} does not match the bound identity for {device_id}.", file=sys.stderr)
             return 4
     print(json.dumps({"allowed": True, "device": device_id, "operation": args.operation}, sort_keys=True))
     return 0
@@ -543,6 +579,8 @@ def find_esptool() -> list[str] | None:
     for command in ("esptool.py", "esptool"):
         executable = command_path(command)
         if executable:
+            if platform.system() == "Windows" and Path(executable).suffix.lower() == ".py":
+                return [sys.executable, executable]
             return [executable]
     if importlib.util.find_spec("esptool") is None:
         return None
