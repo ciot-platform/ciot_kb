@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,6 +148,7 @@ class LocalStateTests(unittest.TestCase):
 
         entry = next(item for item in result if item["name"] == "ttyUSB0")
         self.assertEqual(entry["aliases"], str(alias))
+        self.assertEqual(entry["usb_instance_id"], str(alias))
 
     def test_usb_identity_confidence_is_not_automatic_confirmation(self) -> None:
         from tools.local_state import classify_port
@@ -156,8 +158,27 @@ class LocalStateTests(unittest.TestCase):
 
         self.assertEqual(cp210["confidence"], "inferred")
         self.assertEqual(cp210["requires_physical_confirmation"], "true")
+        self.assertEqual(cp210["usb_instance_id"], cp210["description"])
         self.assertEqual(jlink["confidence"], "deterministic")
         self.assertEqual(jlink["requires_physical_confirmation"], "false")
+
+    def test_linux_driver_name_is_not_a_bindable_usb_identity(self) -> None:
+        from tools.local_state import device_port_matches, port_usb_identity
+
+        port = {"port": "/dev/ttyUSB0", "description": "cp210x", "aliases": ""}
+        self.assertEqual(port_usb_identity(port), "")
+        self.assertFalse(device_port_matches({"usb_instance_ids": ["cp210x"]}, port))
+
+    def test_canonical_by_id_path_matches_discovered_port(self) -> None:
+        from tools.local_state import port_matches_path
+
+        port = {
+            "port": "/dev/ttyUSB0",
+            "description": "cp210x",
+            "aliases": "/dev/serial/by-id/usb-example-id",
+        }
+        self.assertTrue(port_matches_path(port, "/dev/serial/by-id/usb-example-id"))
+        self.assertTrue(port_matches_path(port, "/dev/ttyUSB0"))
 
     def test_esptool_current_output_is_parsed(self) -> None:
         from tools.local_state import parse_esptool_chip
@@ -288,6 +309,52 @@ class LocalStateTests(unittest.TestCase):
             )
         self.assertEqual(refused.returncode, 4)
         self.assertEqual(allowed.returncode, 0)
+
+    def test_preflight_reports_tool_availability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_tool(Path(directory) / "state.json", "preflight")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIn("host", report)
+        self.assertIn("tools", report)
+        self.assertTrue({"nrfjprog", "jlink", "esptool", "idf_py"} <= report["tools"].keys())
+
+    def test_protected_usb_identity_blocks_wrong_logical_device(self) -> None:
+        from tools.local_state import protected_port_owner, device_port_matches
+
+        state = {
+            "devices": {
+                "gateway": {
+                    "protected": True,
+                    "usb_instance_ids": [r"USB\VID_1915&PID_520F\protected-instance"],
+                },
+                "dongle": {
+                    "protected": False,
+                    "usb_instance_ids": [r"USB\VID_1915&PID_520F\dongle-instance"],
+                },
+                "unbound": {"protected": False},
+            }
+        }
+        gateway_port = {
+            "port": "TEST-PORT",
+            "description": "USB Serial Device",
+            "usb_instance_id": r"USB\VID_1915&PID_520F\protected-instance",
+        }
+        owner = protected_port_owner(state, gateway_port)
+        self.assertIsNotNone(owner)
+        self.assertEqual(owner[0], "gateway")
+        self.assertFalse(device_port_matches(state["devices"]["dongle"], gateway_port))
+        self.assertFalse(device_port_matches(state["devices"]["unbound"], gateway_port))
+
+    def test_windows_esptool_script_is_launched_through_python(self) -> None:
+        from tools.local_state import find_esptool
+
+        with mock.patch("tools.local_state.command_path", side_effect=[r"C:\tools\esptool.py"]), mock.patch(
+            "tools.local_state.platform.system", return_value="Windows"
+        ):
+            command = find_esptool()
+
+        self.assertEqual(command, [sys.executable, r"C:\tools\esptool.py"])
 
 
 if __name__ == "__main__":

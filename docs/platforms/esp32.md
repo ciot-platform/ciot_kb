@@ -37,3 +37,8 @@ The skill must not substitute another detected port when the saved port is unava
 - Confirm boot logs contain the expected application identity/version from current config.
 - Stop the monitor before starting a binary UART client.
 - For network checks, obtain the current endpoint/config through CIOT Core rather than assuming an address or topic.
+
+## Target Selection and Ethernet Gating Guidance
+
+- ESP32-S3 must use a separate build directory and target configuration from ESP32 classic.
+- The internal Ethernet MAC implementation in `src/esp32/ciot_eth.c` is ESP32-classic-only; do not enable that backend for ESP32-S3. Wi-Fi remains separate and supported.

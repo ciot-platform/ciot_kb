@@ -15,7 +15,10 @@
       ],
       "enabled": true,
       "protected": true,
-      "protection_reason": "<why this device must not be used by AI sessions>"
+      "protection_reason": "<why this device must not be used by AI sessions>",
+      "usb_instance_ids": [
+        "<confirmed PnP instance ID or Linux by-id alias>"
+      ]
     }
   },
   "profiles": {
