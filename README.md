@@ -11,7 +11,8 @@ The MVP covers:
 - ESP32 builds, UART programming, execution, and monitoring;
 - nRF52 PCA10040 builds, programming, execution, and DFU;
 - CIOT Core and interface interaction over UART, HTTP, and MQTT;
-- OTA on supported targets and nRF52 DFU as a separate workflow.
+- OTA on supported targets and nRF52 DFU as a separate workflow;
+- an autonomous test lab: build, flash, control, and validate boards and host programs with recorded evidence.
 
 This repository contains CIOT platform knowledge. It must not contain Prodaq product knowledge, credentials, real device identifiers, or local serial-port state.
 
@@ -42,6 +43,8 @@ Name the symbol and link to the canonical `.proto`, `.h`, `.c`, CMake, Make, or 
 - [Serial-port state policy](docs/workflows/serial-port.md)
 - [Agent skills](skills/index.md)
 - [Hardware discovery workflow](docs/workflows/hardware-discovery.md)
+- [Test scenarios](docs/workflows/scenarios.md)
+- [Issue validation](docs/workflows/issue-validation.md)
 
 ## Canonical repositories
 

@@ -24,10 +24,10 @@ from ciot_build import DEFAULT_PROJECTS, build, local_secrets  # noqa: E402
 from ciot_client import load_protocol, redact  # noqa: E402
 from ciot_control import BLINK_MS, HOST_URL, control  # noqa: E402
 from ciot_flash import ESP_TARGETS, FLASH_BAUD, known_good_manifest, operate  # noqa: E402
+from ciot_issue import Github, IssueError, Reporter, load_plan, make_plan, make_report, parse_reference, plan_path  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
 from ciot_scenario import (  # noqa: E402
     SCENARIOS,
-    TARGETS,
     Options,
     Services,
     load,
@@ -40,7 +40,7 @@ BUILD_TARGETS = tuple(DEFAULT_PROJECTS)
 PROGRAMMING = {"flash", "erase", "reset", "recover"}
 DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
 VERSION = re.compile(r"\d+\.\d+(?:\.\d+)*[a-z]?")
-EXIT_CODES = {"pass": 0, "blocked": 5, "not_applicable": 5, "fail": 6}
+EXIT_CODES = {"pass": 0, "blocked": 5, "needs_human": 5, "not_applicable": 5, "fail": 6}
 MAX_RUN_SECONDS = 3600
 
 
@@ -635,6 +635,26 @@ def scenario(args: argparse.Namespace) -> int:
     return report_result({"result": overall, "scenarios": results})
 
 
+def issue(args: argparse.Namespace) -> int:
+    repository, number = parse_reference(args.issue)
+    source = ciot_c_path()
+    github = Github()
+    try:
+        if args.action == "plan":
+            commit = command_output(["git", "-C", str(source), "rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}"])
+            if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                raise ValueError(f"{args.commit} is not a commit of {source}")
+            print(json.dumps(make_plan(github, repository, number, commit), indent=2))
+            return 0
+        protocol = load_protocol(str(source / "scripts"))
+        scenarios = {path.stem: load(path, protocol) for path in SCENARIOS.glob("*.json")}
+        plan = load_plan(plan_path(repository, number), args.issue, scenarios)
+        reporter = Reporter(github, plan, scenarios, lab.state_path().parent / "runs", local_secrets(source))
+        return report_result(make_report(reporter, args.publish))
+    except IssueError as error:
+        return report_result({"result": "blocked", "reasons": [str(error)]})
+
+
 def scenario_input(value: str) -> tuple[str, str]:
     name, separator, text = value.partition("=")
     if not separator or not name or not text:
@@ -747,6 +767,16 @@ def parser() -> argparse.ArgumentParser:
     add_control_commands(subcommands)
     add_fixture_commands(subcommands.add_parser("fixture", help="control local HTTP and MQTT test peers"))
     add_scenario_commands(subcommands.add_parser("scenario", help="check and run the scenarios of this repository"))
+    issues = subcommands.add_parser("issue", help="match an issue checklist with recorded evidence").add_subparsers(
+        dest="action", required=True
+    )
+    planner = issues.add_parser("plan", help="read the checklist and write the plan file to fill in")
+    planner.add_argument("--commit", default="HEAD", help="ciot_c commit under validation")
+    reporter = issues.add_parser("report", help="evaluate the plan; nothing is published without --publish")
+    reporter.add_argument("--publish", action="store_true", help="write the report, ticks, and new defects to GitHub")
+    for subparser in (planner, reporter):
+        subparser.add_argument("--issue", required=True, metavar="OWNER/REPOSITORY#NUMBER")
+        subparser.set_defaults(handler=issue)
     return result
 
 
