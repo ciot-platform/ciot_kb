@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "devices": {
     "<device-id>": {
       "target": "esp32",
@@ -18,21 +18,48 @@
       "protection_reason": "<why this device must not be used by AI sessions>",
       "usb_instance_ids": [
         "<confirmed PnP instance ID or Linux by-id alias>"
-      ]
+      ],
+      "autonomy": {
+        "operations": [
+          "flash",
+          "reset"
+        ],
+        "granted_at": 0
+      },
+      "safe_gpio_pins": [],
+      "recovery": "esptool-uart",
+      "profiles": {
+        "runtime": {
+          "serial": {
+            "port": "<explicitly selected port>",
+            "baud": "<explicitly selected baud rate>"
+          }
+        }
+      },
+      "endpoints": {
+        "<endpoint-profile>": {
+          "protocol": "http",
+          "host": "<device-host>",
+          "path": "<route>",
+          "requires": "<optional network precondition>"
+        }
+      }
     }
   },
   "profiles": {
-    "esp32:runtime": {
+    "windows:runtime": {
       "serial": {
         "port": "<explicitly selected port>",
         "baud": "<explicitly selected baud rate>"
       }
-    },
-    "nrf52-pca10040:runtime": {
-      "serial": {
-        "port": "<explicitly selected port>",
-        "baud": "<explicitly selected baud rate>"
-      }
+    }
+  },
+  "endpoints": {},
+  "leases": {
+    "<device-id>": {
+      "owner": "<session-name>",
+      "acquired_at": 0,
+      "expires_at": 0
     }
   }
 }

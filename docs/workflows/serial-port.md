@@ -4,7 +4,7 @@
 
 A serial port is local user state, not repository configuration.
 
-- Ask for a port once when the host/target/profile has no saved selection.
+- Ask for a port once when the device and profile, or the host target and profile, have no saved selection.
 - Save it only after the user explicitly confirms it.
 - Reuse it in later invocations and sessions.
 - Never hardcode or assume a port.
@@ -19,11 +19,15 @@ A serial port is local user state, not repository configuration.
 - Linux/WSL: the current user's config directory, normally under the home directory;
 - do not store under the Git worktree.
 
-Use a target/profile key, so ESP32 and nRF52 can have independent runtime port selections. A J-Link programmer is not automatically a CIOT UART profile.
+Hardware profiles belong to a registered device (`--device <device-id>`), so two boards with the same target keep independent selections. Only host targets (`windows`, `linux`, `wsl`) use `--target`. A J-Link programmer is not automatically a CIOT UART profile.
+
+## Legacy entries
+
+Older state files stored hardware profiles and endpoints by target. They are assigned to a device automatically only when exactly one registered device has that target. Every other entry is preserved and reported by `list`; ask the user which device owns it, then run `adopt-entry --device <device-id> --section profiles --key <target>:<profile>`.
 
 ## First selection flow
 
-1. Check for saved state for the exact host, target, and profile.
+1. Check for saved state for the exact device and profile.
 2. If found, report or silently reuse it according to the tool's normal behavior; do not prompt again.
 3. If absent, list candidates for information only.
 4. Ask the user to select the port exactly once.

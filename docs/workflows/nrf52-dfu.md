@@ -18,7 +18,7 @@ The nRF52 PCA10040 reference build uses DFU for firmware replacement and disable
 - firmware init packet and application image are prepared with compatible version/CRC/signing assumptions;
 - the transport is identified explicitly;
 - a saved serial selection exists for UART DFU, or the user confirms it once;
-- the user explicitly confirms the state-changing operation.
+- `check-device --operation dfu` allows the selected device.
 
 ## Procedure
 

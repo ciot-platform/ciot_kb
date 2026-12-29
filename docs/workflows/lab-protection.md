@@ -8,11 +8,52 @@ Protection state is local user state outside Git. The repository contains only t
 
 ## Device states
 
-- `enabled: true`, `protected: false`: available to an AI session;
+- `enabled: true`, `protected: false`: available to an AI session for read-only operations, and for the state-changing operations in its autonomy grant;
 - `protected: true`: blocked for every AI operation, including read-only mapping, monitor, reset, flash, DFU, OTA, and configuration;
 - `enabled: false`: unavailable for test sessions until explicitly enabled.
 
-Protection is stronger than capability. A protected device remains blocked even if its capability list includes UART, HTTP, DFU, or programming.
+Protection is stronger than capability and autonomy. A protected device remains blocked even if its capability list includes UART, HTTP, DFU, or programming, and even if operations were granted. Replacing a device entry with `set-device --replace` keeps its protection and USB binding.
+
+## Autonomy grants
+
+A grant records which state-changing operations an AI session may run on one device without asking again.
+
+| Class | Operations | Rule |
+|---|---|---|
+| Read-only | `map`, `monitor`, `read` | allowed on enabled, unprotected devices |
+| Grantable | `configure`, `dfu`, `erase`, `flash`, `gpio`, `ota`, `recover`, `reset` | blocked until granted |
+| Irreversible | `efuse`, `flash-encryption`, `readback-protection`, `secure-boot` | always blocked |
+
+Unknown operation names are blocked. `gpio` also requires every `--pin` to be in the device's safe pin list.
+
+Record a grant only after an explicit user request:
+
+- `python tools/local_state.py grant-autonomy --id <device-id> --operation <operation> --confirm`
+- `python tools/local_state.py grant-autonomy --id <device-id> --all --confirm`
+
+`--all` expands to the operations grantable today; operations added later need a new grant. Remove grants with `revoke-autonomy --id <device-id>`, optionally limited by `--operation`.
+
+Declare safe pins and the recovery method with `set-device --safe-gpio <pin> --recovery <method>`. Changing the target or board name of an entry clears its grant, safe pins, and recovery method, because they were confirmed for different hardware.
+
+## Leases
+
+A lease reserves one device for one session. Acquire it before the first operation, pass the same owner to `check-device`, and release it at the end:
+
+- `python tools/local_state.py acquire-lease --id <device-id> --owner <session-name> --ttl-seconds <seconds>`
+- `python tools/local_state.py release-lease --id <device-id> --owner <session-name>`
+
+Acquiring again with the same owner renews the lease. Another owner is refused until the lease is released or expires; an expired lease can be taken over and the previous owner is reported. Do not reuse another session's owner name.
+
+## Exit codes
+
+- `0`: allowed or saved;
+- `1`: invalid input or unreadable state;
+- `2`: unknown device, missing entry, or unavailable port;
+- `3`: entry exists and `--replace` was not given;
+- `4`: blocked by protection, disabled state, missing grant, unsafe pin, missing confirmation, or USB identity;
+- `7`: leased by another session; retry after release or expiry.
+
+`probe-esp` also uses `5` when esptool is missing and `6` when the probe fails.
 
 ## Commands
 
@@ -32,7 +73,9 @@ Binding accepts the current serial node or its canonical `/dev/serial/by-id/...`
 
 Require an operation to be allowed before opening any transport:
 
-- `python tools/local_state.py check-device --id <device-id> --operation <operation> --port <confirmed-port>`
+- `python tools/local_state.py check-device --id <device-id> --operation <operation> --owner <session-name> --port <confirmed-port>`
+
+Without `--port` the result reports `port_verified: false`: the operation is authorized, but the physical board was not verified.
 
 Remove protection only after an explicit user request:
 

@@ -37,13 +37,13 @@ class LocalStateTests(unittest.TestCase):
                 state_path,
                 "set",
                 "--target",
-                "esp32",
+                "windows",
                 "--port",
                 "<confirmed-port>",
                 "--baud",
                 "115200",
             )
-            loaded = self.run_tool(state_path, "get", "--target", "esp32")
+            loaded = self.run_tool(state_path, "get", "--target", "windows")
         self.assertEqual(saved.returncode, 0)
         self.assertEqual(loaded.returncode, 0)
         self.assertEqual(json.loads(loaded.stdout)["serial"]["port"], "<confirmed-port>")
@@ -51,23 +51,11 @@ class LocalStateTests(unittest.TestCase):
     def test_reconfiguration_requires_replace(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"
-            self.run_tool(
-                state_path, "set", "--target", "nrf52-pca10040", "--port", "old", "--baud", "115200"
-            )
-            refused = self.run_tool(
-                state_path, "set", "--target", "nrf52-pca10040", "--port", "new", "--baud", "115200"
-            )
-            replaced = self.run_tool(
-                state_path,
-                "set",
-                "--target",
-                "nrf52-pca10040",
-                "--port",
-                "new",
-                "--baud",
-                "115200",
-                "--replace",
-            )
+            self.add_device(state_path, "bench-nrf", "nrf52-pca10040")
+            command = ["set", "--device", "bench-nrf", "--baud", "115200", "--port"]
+            self.run_tool(state_path, *command, "old")
+            refused = self.run_tool(state_path, *command, "new")
+            replaced = self.run_tool(state_path, *command, "new", "--replace")
         self.assertEqual(refused.returncode, 3)
         self.assertEqual(replaced.returncode, 0)
 
@@ -93,7 +81,7 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(saved.returncode, 0)
         self.assertEqual(listed.returncode, 0)
         state = json.loads(listed.stdout)
-        self.assertEqual(state["version"], 2)
+        self.assertEqual(state["version"], 3)
         self.assertEqual(state["devices"]["bench-esp32"]["target"], "esp32")
         self.assertTrue(state["devices"]["bench-esp32"]["enabled"])
 
@@ -194,11 +182,12 @@ class LocalStateTests(unittest.TestCase):
     def test_endpoint_is_saved_without_becoming_a_global_route(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-esp32", "esp32")
             saved = self.run_tool(
                 state_path,
                 "set-endpoint",
-                "--target",
-                "esp32",
+                "--device",
+                "bench-esp32",
                 "--profile",
                 "test-http",
                 "--protocol",
@@ -212,17 +201,20 @@ class LocalStateTests(unittest.TestCase):
             )
             listed = self.run_tool(state_path, "list")
         self.assertEqual(saved.returncode, 0)
-        endpoint = json.loads(listed.stdout)["endpoints"]["esp32:test-http"]
+        state = json.loads(listed.stdout)
+        self.assertEqual(state["endpoints"], {})
+        endpoint = state["devices"]["bench-esp32"]["endpoints"]["test-http"]
         self.assertEqual(endpoint["path"], "/v3/test")
         self.assertEqual(endpoint["requires"], "connected to device AP")
 
     def test_endpoint_reconfiguration_requires_replace(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-esp32", "esp32")
             command = [
                 "set-endpoint",
-                "--target",
-                "esp32",
+                "--device",
+                "bench-esp32",
                 "--profile",
                 "test-http",
                 "--protocol",
@@ -264,6 +256,219 @@ class LocalStateTests(unittest.TestCase):
             loaded = self.run_tool(state_path, "get", "--target", "windows", "--profile", "modbus")
         self.assertEqual(saved.returncode, 0)
         self.assertEqual(json.loads(loaded.stdout)["serial"]["server_id"], 1)
+
+    def add_device(self, state_path: Path, device_id: str, target: str, *extra: str) -> None:
+        result = self.run_tool(
+            state_path, "set-device", "--id", device_id, "--target", target, "--board", "devkit", "--enabled", *extra
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def read_state(self, state_path: Path) -> dict:
+        return json.loads(self.run_tool(state_path, "list").stdout)
+
+    def check(self, state_path: Path, operation: str, *extra: str) -> subprocess.CompletedProcess[str]:
+        return self.run_tool(state_path, "check-device", "--id", "bench-a", "--operation", operation, *extra)
+
+    def test_same_target_devices_keep_independent_profiles_and_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            for name in ("bench-a", "bench-b"):
+                self.add_device(state_path, name, "esp32")
+                self.run_tool(state_path, "set", "--device", name, "--port", f"port-{name}", "--baud", "115200")
+                self.run_tool(
+                    state_path, "set-endpoint", "--device", name, "--profile", "api", "--protocol", "http",
+                    "--host", f"{name}.invalid",
+                )
+            devices = self.read_state(state_path)["devices"]
+            refused = self.run_tool(state_path, "set", "--target", "esp32", "--port", "x", "--baud", "115200")
+        for name in ("bench-a", "bench-b"):
+            self.assertEqual(devices[name]["profiles"]["runtime"]["serial"]["port"], f"port-{name}")
+            self.assertEqual(devices[name]["endpoints"]["api"]["host"], f"{name}.invalid")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("--device", refused.stderr)
+
+    def test_v2_migration_assigns_only_unambiguous_entries(self) -> None:
+        def serial(port: str) -> dict:
+            return {"serial": {"port": port, "baud": 115200}}
+
+        legacy = {
+            "version": 2,
+            "devices": {
+                "bench-a": {"target": "esp32", "enabled": True, "protected": True, "usb_instance_ids": ["usb-a"]},
+                "bench-b": {"target": "esp32", "enabled": True, "protected": False},
+                "bench-nrf": {"target": "nrf52-pca10040", "enabled": True, "protected": False},
+            },
+            "profiles": {
+                "esp32:runtime": serial("shared"),
+                "nrf52-pca10040:runtime": serial("nrf"),
+                "windows:modbus": serial("host"),
+            },
+            "endpoints": {"esp8266:api": {"protocol": "http", "host": "192.0.2.1"}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text(json.dumps(legacy), encoding="utf-8")
+            listed = self.run_tool(state_path, "list")
+            missing = self.run_tool(state_path, "get", "--device", "bench-b")
+            adopted = self.run_tool(
+                state_path, "adopt-entry", "--device", "bench-b", "--section", "profiles", "--key", "esp32:runtime"
+            )
+            after = self.read_state(state_path)
+        state = json.loads(listed.stdout)
+        self.assertEqual(state["version"], 3)
+        self.assertEqual(set(state["profiles"]), {"esp32:runtime", "windows:modbus"})
+        self.assertEqual(set(state["endpoints"]), {"esp8266:api"})
+        self.assertEqual(state["devices"]["bench-nrf"]["profiles"]["runtime"], serial("nrf"))
+        self.assertTrue(state["devices"]["bench-a"]["protected"])
+        self.assertEqual(state["devices"]["bench-a"]["usb_instance_ids"], ["usb-a"])
+        self.assertIn("profiles/esp32:runtime (candidate devices: bench-a, bench-b)", listed.stderr)
+        self.assertIn("endpoints/esp8266:api (candidate devices: none registered)", listed.stderr)
+        self.assertNotIn("windows:modbus", listed.stderr)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("owner is unknown", missing.stderr)
+        self.assertEqual(adopted.returncode, 0, adopted.stderr)
+        self.assertEqual(after["devices"]["bench-b"]["profiles"]["runtime"], serial("shared"))
+        self.assertEqual(set(after["profiles"]), {"windows:modbus"})
+
+    def test_v1_state_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text(json.dumps({"version": 1, "profiles": {"esp32:runtime": {}}}), encoding="utf-8")
+            state = self.read_state(state_path)
+        self.assertEqual(state["version"], 3)
+        self.assertEqual(state["profiles"], {"esp32:runtime": {}})
+
+    def test_operations_require_a_grant(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32")
+            grant = ["grant-autonomy", "--id", "bench-a", "--operation", "flash"]
+            self.assertEqual(self.check(state_path, "monitor").returncode, 0)
+            self.assertEqual(self.check(state_path, "flash").returncode, 4)
+            self.assertEqual(self.run_tool(state_path, *grant).returncode, 4)
+            self.assertEqual(self.check(state_path, "flash").returncode, 4)
+            self.assertEqual(self.run_tool(state_path, *grant, "--confirm").returncode, 0)
+            self.assertEqual(self.check(state_path, "flash").returncode, 0)
+            self.assertEqual(self.check(state_path, "erase").returncode, 4)
+            self.assertEqual(self.check(state_path, "flsh").returncode, 4)
+            self.run_tool(state_path, "revoke-autonomy", "--id", "bench-a")
+            self.assertEqual(self.check(state_path, "flash").returncode, 4)
+
+    def test_grant_does_not_override_protected_or_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32")
+            self.run_tool(state_path, "grant-autonomy", "--id", "bench-a", "--all", "--confirm")
+            self.assertEqual(self.check(state_path, "flash").returncode, 0)
+            self.run_tool(state_path, "protect-device", "--id", "bench-a", "--protect")
+            self.assertEqual(self.check(state_path, "flash").returncode, 4)
+            lease = self.run_tool(state_path, "acquire-lease", "--id", "bench-a", "--owner", "session-a")
+            self.assertEqual(lease.returncode, 4)
+            self.run_tool(state_path, "protect-device", "--id", "bench-a", "--unprotect", "--confirm")
+            self.run_tool(
+                state_path, "set-device", "--id", "bench-a", "--target", "esp32", "--board", "devkit", "--replace"
+            )
+            self.assertEqual(self.check(state_path, "flash").returncode, 4)
+
+    def test_irreversible_operations_are_always_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32")
+            self.run_tool(state_path, "grant-autonomy", "--id", "bench-a", "--all", "--confirm")
+            state = self.read_state(state_path)
+            for operation in ("efuse", "secure-boot", "flash-encryption", "readback-protection"):
+                refused = self.run_tool(
+                    state_path, "grant-autonomy", "--id", "bench-a", "--operation", operation, "--confirm"
+                )
+                self.assertEqual(refused.returncode, 4)
+                state["devices"]["bench-a"]["autonomy"]["operations"].append(operation)
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            for operation in ("efuse", "secure-boot", "flash-encryption", "readback-protection"):
+                self.assertEqual(self.check(state_path, operation).returncode, 4)
+
+    def test_gpio_is_limited_to_declared_safe_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32", "--safe-gpio", "4", "--safe-gpio", "5")
+            self.run_tool(state_path, "grant-autonomy", "--id", "bench-a", "--operation", "gpio", "--confirm")
+            self.assertEqual(self.check(state_path, "gpio", "--pin", "4", "--pin", "5").returncode, 0)
+            self.assertEqual(self.check(state_path, "gpio", "--pin", "4", "--pin", "6").returncode, 4)
+            self.assertEqual(self.check(state_path, "gpio").returncode, 4)
+
+    def test_lease_excludes_other_owners_until_it_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32")
+            acquire = ["acquire-lease", "--id", "bench-a", "--owner"]
+            release = ["release-lease", "--id", "bench-a", "--owner"]
+            self.assertEqual(self.run_tool(state_path, *acquire, "session-a").returncode, 0)
+            self.assertEqual(self.run_tool(state_path, *acquire, "session-a").returncode, 0)
+            self.assertEqual(self.run_tool(state_path, *acquire, "session-b").returncode, 7)
+            self.assertEqual(self.run_tool(state_path, *release, "session-b").returncode, 7)
+            self.assertEqual(self.check(state_path, "monitor", "--owner", "session-a").returncode, 0)
+            self.assertEqual(self.check(state_path, "monitor", "--owner", "session-b").returncode, 7)
+            self.assertEqual(self.check(state_path, "monitor").returncode, 7)
+
+            state = self.read_state(state_path)
+            state["leases"]["bench-a"]["expires_at"] = 1
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            takeover = self.run_tool(state_path, *acquire, "session-b")
+            self.assertEqual(takeover.returncode, 0)
+            self.assertEqual(json.loads(takeover.stdout)["expired_owner"], "session-a")
+            self.assertEqual(self.run_tool(state_path, *release, "session-b").returncode, 0)
+            self.assertEqual(self.read_state(state_path)["leases"], {})
+
+    def test_concurrent_lease_requests_have_one_winner(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32")
+            environment = {**os.environ, "CIOT_KB_STATE_PATH": str(state_path)}
+            processes = [
+                subprocess.Popen(
+                    [sys.executable, str(SCRIPT), "acquire-lease", "--id", "bench-a", "--owner", f"session-{index}"],
+                    env=environment,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                for index in range(6)
+            ]
+            codes = sorted(process.wait() for process in processes)
+        self.assertEqual(codes, [0, 7, 7, 7, 7, 7])
+
+    def test_replacing_a_device_keeps_protection_and_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32", "--safe-gpio", "4", "--recovery", "esptool-uart")
+            self.run_tool(state_path, "grant-autonomy", "--id", "bench-a", "--operation", "flash", "--confirm")
+            self.run_tool(state_path, "protect-device", "--id", "bench-a", "--protect", "--reason", "gateway")
+            state = self.read_state(state_path)
+            state["devices"]["bench-a"]["usb_instance_ids"] = ["usb-a"]
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            self.add_device(state_path, "bench-a", "esp32", "--replace")
+            same_board = self.read_state(state_path)["devices"]["bench-a"]
+            self.add_device(state_path, "bench-a", "esp32s3", "--replace")
+            other_board = self.read_state(state_path)["devices"]["bench-a"]
+        for device in (same_board, other_board):
+            self.assertTrue(device["protected"])
+            self.assertEqual(device["protection_reason"], "gateway")
+            self.assertEqual(device["usb_instance_ids"], ["usb-a"])
+        self.assertEqual(same_board["autonomy"]["operations"], ["flash"])
+        self.assertEqual(same_board["safe_gpio_pins"], [4])
+        self.assertEqual(same_board["recovery"], "esptool-uart")
+        self.assertEqual(other_board["autonomy"]["operations"], [])
+        self.assertEqual(other_board["safe_gpio_pins"], [])
+
+    def test_esp_probe_refuses_a_protected_port(self) -> None:
+        from tools import local_state
+
+        port = {"port": "TEST-PORT", "usb_instance_id": "usb-a"}
+        state = {"devices": {"gateway": {"protected": True, "usb_instance_ids": ["usb-a"]}}}
+        arguments = mock.Mock(allow_reset=True, port="TEST-PORT", baud=115200)
+        with mock.patch.object(local_state, "discover_ports", return_value=[port]), mock.patch.object(
+            local_state, "load_state", return_value=state
+        ), mock.patch.object(local_state, "run_command") as run, mock.patch("sys.stderr"):
+            self.assertEqual(local_state.probe_esp(arguments), 4)
+        run.assert_not_called()
 
     def test_protected_device_is_blocked_for_ai(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

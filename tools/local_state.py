@@ -14,8 +14,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 
 USB_IDENTITIES = {
@@ -27,7 +33,16 @@ USB_IDENTITIES = {
     ("1A86", "7523"): ("wch-ch340", "inferred", "esp-family"),
 }
 
-ALLOWED_TARGETS = {"esp32", "esp8266", "nrf52-pca10040", "nrf51", "nrf", "windows", "linux", "wsl"}
+STATE_VERSION = 3
+LOCK_TIMEOUT_SECONDS = 15.0
+MAX_LEASE_SECONDS = 86400
+
+HOST_TARGETS = {"windows", "linux", "wsl"}
+ALLOWED_TARGETS = HOST_TARGETS | {"esp32", "esp32s3", "esp8266", "nrf52-pca10040", "nrf51", "nrf"}
+READ_OPERATIONS = {"map", "monitor", "read"}
+GRANTABLE_OPERATIONS = {"configure", "dfu", "erase", "flash", "gpio", "ota", "recover", "reset"}
+IRREVERSIBLE_OPERATIONS = {"efuse", "flash-encryption", "readback-protection", "secure-boot"}
+RECOVERY_METHODS = ("esptool-uart", "jlink", "manual")
 ALLOWED_CAPABILITIES = {
     "build",
     "run",
@@ -55,19 +70,90 @@ def state_path() -> Path:
 
 def load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return {"version": 2, "profiles": {}, "devices": {}, "endpoints": {}}
+        return {"version": STATE_VERSION, "profiles": {}, "devices": {}, "endpoints": {}, "leases": {}}
     with path.open("r", encoding="utf-8") as stream:
         state = json.load(stream)
-    if state.get("version") == 1 and isinstance(state.get("profiles"), dict):
-        return {"version": 2, "profiles": state["profiles"], "devices": {}, "endpoints": {}}
-    if state.get("version") != 2 or not isinstance(state.get("profiles"), dict) or not isinstance(
-        state.get("devices"), dict
-    ):
+    if not isinstance(state, dict) or state.get("version") not in {1, 2, STATE_VERSION}:
         raise ValueError(f"Unsupported state schema in {path}")
-    state.setdefault("endpoints", {})
-    if not isinstance(state["endpoints"], dict):
-        raise ValueError(f"Unsupported endpoints schema in {path}")
+    if state["version"] == 1:
+        state.setdefault("devices", {})
+    if state["version"] < STATE_VERSION:
+        state.setdefault("endpoints", {})
+        state.setdefault("leases", {})
+    for section in ("profiles", "devices", "endpoints", "leases"):
+        if not isinstance(state.get(section), dict):
+            raise ValueError(f"Unsupported {section} schema in {path}")
+    if state["version"] < STATE_VERSION:
+        migrate_target_entries(state)
+        state["version"] = STATE_VERSION
     return state
+
+
+def devices_for_target(state: dict[str, Any], target: str) -> list[str]:
+    return sorted(key for key, device in state["devices"].items() if device.get("target") == target)
+
+
+def migrate_target_entries(state: dict[str, Any]) -> None:
+    """Move target-keyed entries to a device only when exactly one device can own them."""
+    for section in ("profiles", "endpoints"):
+        for key in list(state[section]):
+            target, _, name = key.partition(":")
+            owners = devices_for_target(state, target)
+            if target in HOST_TARGETS or not name or len(owners) != 1:
+                continue
+            state["devices"][owners[0]].setdefault(section, {})[name] = state[section].pop(key)
+
+
+def unassigned_entries(state: dict[str, Any]) -> list[str]:
+    """Describe legacy hardware entries whose owning device is still unknown."""
+    notes: list[str] = []
+    for section in ("profiles", "endpoints"):
+        for key in sorted(state[section]):
+            target = key.partition(":")[0]
+            if target in HOST_TARGETS:
+                continue
+            candidates = ", ".join(devices_for_target(state, target)) or "none registered"
+            notes.append(
+                f"Unassigned legacy entry {section}/{key} (candidate devices: {candidates}). "
+                "Assign it with adopt-entry after the user confirms the owner."
+            )
+    return notes
+
+
+def try_lock(descriptor: int) -> bool:
+    try:
+        if sys.platform == "win32":
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+def unlock(descriptor: int) -> None:
+    if sys.platform == "win32":
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
+@contextmanager
+def state_lock(path: Path) -> Iterator[None]:
+    """Serialize read-modify-write cycles; the OS drops the lock if the process dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as stream:
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        while not try_lock(stream.fileno()):
+            if time.monotonic() >= deadline:
+                raise OSError(f"State file {path} is locked by another process")
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            unlock(stream.fileno())
 
 
 def profile_key(target: str, profile: str) -> str:
@@ -84,15 +170,47 @@ def validate_name(name: str, label: str) -> str:
     return name
 
 
+def require_device(state: dict[str, Any], name: str) -> dict[str, Any]:
+    device = state["devices"].get(validate_name(name, "device id"))
+    if device is None:
+        raise ValueError(f"Unknown device id: {name}")
+    return device
+
+
+def writable_section(state: dict[str, Any], section: str, args: argparse.Namespace) -> tuple[dict[str, Any], str, str]:
+    """Return the container, key, and display label for a profile or endpoint write."""
+    if args.device:
+        device = require_device(state, args.device)
+        name = validate_name(args.profile, "profile name")
+        return device.setdefault(section, {}), name, f"{args.device}/{name}"
+    key = profile_key(args.target, args.profile)
+    if args.target not in HOST_TARGETS:
+        raise ValueError(f"Target {args.target} can match several boards; use --device <device-id>")
+    return state[section], key, key
+
+
 def save_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
         json.dump(state, stream, indent=2, sort_keys=True)
         stream.write("\n")
         temporary = Path(stream.name)
-    os.replace(temporary, path)
+    replace_file(temporary, path)
     if os.name != "nt":
         path.chmod(0o600)
+
+
+def replace_file(temporary: Path, path: Path) -> None:
+    """Replace atomically, retrying while a Windows reader briefly holds the file open."""
+    for attempt in range(20):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                temporary.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05)
 
 
 def extract_usb_id(instance_id: str) -> tuple[str, str] | tuple[None, None]:
@@ -214,16 +332,27 @@ def list_ports(_args: argparse.Namespace) -> int:
 
 
 def list_state(_args: argparse.Namespace) -> int:
-    print(json.dumps(load_state(state_path()), indent=2, sort_keys=True))
+    state = load_state(state_path())
+    print(json.dumps(state, indent=2, sort_keys=True))
+    for note in unassigned_entries(state):
+        print(note, file=sys.stderr)
     return 0
 
 
 def get_profile(args: argparse.Namespace) -> int:
     state = load_state(state_path())
-    key = profile_key(args.target, args.profile)
-    value = state["profiles"].get(key)
+    if args.device:
+        device = require_device(state, args.device)
+        label = f"{args.device}/{args.profile}"
+        legacy_key = f"{device.get('target')}:{args.profile}"
+        value = device.get("profiles", {}).get(args.profile)
+    else:
+        label = legacy_key = profile_key(args.target, args.profile)
+        value = state["profiles"].get(label)
     if value is None:
-        print(f"No saved serial selection for {key}.", file=sys.stderr)
+        print(f"No saved serial selection for {label}.", file=sys.stderr)
+        if args.device and legacy_key in state["profiles"]:
+            print(f"Legacy profile {legacy_key} exists but its owner is unknown; see adopt-entry.", file=sys.stderr)
         return 2
     print(json.dumps(value, indent=2, sort_keys=True))
     return 0
@@ -232,9 +361,9 @@ def get_profile(args: argparse.Namespace) -> int:
 def set_profile(args: argparse.Namespace) -> int:
     path = state_path()
     state = load_state(path)
-    key = profile_key(args.target, args.profile)
-    if key in state["profiles"] and not args.replace:
-        print(f"Profile {key} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
+    profiles, key, label = writable_section(state, "profiles", args)
+    if key in profiles and not args.replace:
+        print(f"Profile {label} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
         return 3
     serial = {"port": args.port, "baud": args.baud}
     if args.protocol:
@@ -247,9 +376,27 @@ def set_profile(args: argparse.Namespace) -> int:
         serial["stop_bits"] = args.stop_bits
     if args.server_id is not None:
         serial["server_id"] = args.server_id
-    state["profiles"][key] = {"serial": serial}
+    profiles[key] = {"serial": serial}
     save_state(path, state)
-    print(f"Saved confirmed serial selection for {key} at {path}.")
+    print(f"Saved confirmed serial selection for {label} at {path}.")
+    return 0
+
+
+def adopt_entry(args: argparse.Namespace) -> int:
+    path = state_path()
+    state = load_state(path)
+    device = require_device(state, args.device)
+    target, _, name = args.key.partition(":")
+    if target in HOST_TARGETS or args.key not in state[args.section]:
+        print(f"No unassigned legacy entry {args.section}/{args.key}.", file=sys.stderr)
+        return 2
+    entries = device.setdefault(args.section, {})
+    if name in entries and not args.replace:
+        print(f"Entry {args.device}/{name} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
+        return 3
+    entries[name] = state[args.section].pop(args.key)
+    save_state(path, state)
+    print(f"Assigned {args.section}/{args.key} to device {args.device} at {path}.")
     return 0
 
 
@@ -266,15 +413,25 @@ def set_device(args: argparse.Namespace) -> int:
     if device_id in state["devices"] and not args.replace:
         print(f"Device {device_id} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
         return 3
-    state["devices"][device_id] = {
-        "target": args.target,
-        "board": args.board,
-        "description": args.description or "",
-        "capabilities": capabilities,
-        "enabled": args.enabled,
-        "protected": False,
-        "protection_reason": "",
-    }
+    if any(pin < 0 for pin in args.safe_gpio or []):
+        raise ValueError("Safe GPIO pins must be zero or greater")
+    device = state["devices"].setdefault(device_id, {"protected": False, "protection_reason": ""})
+    if (device.get("target"), device.get("board")) != (args.target, args.board):
+        # Grants and pins were confirmed for the previous hardware, not for this one.
+        device.update({"autonomy": {"operations": []}, "safe_gpio_pins": [], "recovery": ""})
+    device.update(
+        {
+            "target": args.target,
+            "board": args.board,
+            "description": args.description or "",
+            "capabilities": capabilities,
+            "enabled": args.enabled,
+        }
+    )
+    if args.safe_gpio is not None:
+        device["safe_gpio_pins"] = sorted(set(args.safe_gpio))
+    if args.recovery is not None:
+        device["recovery"] = args.recovery
     save_state(path, state)
     print(f"Saved confirmed device inventory entry {device_id} at {path}.")
     return 0
@@ -283,11 +440,9 @@ def set_device(args: argparse.Namespace) -> int:
 def set_endpoint(args: argparse.Namespace) -> int:
     path = state_path()
     state = load_state(path)
-    key = profile_key(args.target, args.profile)
-    if args.protocol not in {"http", "mqtt"}:
-        raise ValueError(f"Unsupported endpoint protocol: {args.protocol}")
-    if key in state["endpoints"] and not args.replace:
-        print(f"Endpoint {key} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
+    endpoints, key, label = writable_section(state, "endpoints", args)
+    if key in endpoints and not args.replace:
+        print(f"Endpoint {label} already exists. Pass --replace after explicit user reconfiguration.", file=sys.stderr)
         return 3
     endpoint: dict[str, Any] = {
         "protocol": args.protocol,
@@ -297,9 +452,9 @@ def set_endpoint(args: argparse.Namespace) -> int:
     }
     if args.port is not None:
         endpoint["port"] = args.port
-    state["endpoints"][key] = endpoint
+    endpoints[key] = endpoint
     save_state(path, state)
-    print(f"Saved confirmed endpoint {key} at {path}.")
+    print(f"Saved confirmed endpoint {label} at {path}.")
     return 0
 
 
@@ -320,6 +475,118 @@ def set_device_protection(args: argparse.Namespace) -> int:
     save_state(path, state)
     state_name = "protected" if args.protect else "unprotected"
     print(f"Device {device_id} is now {state_name} at {path}.")
+    return 0
+
+
+def granted_operations(device: dict[str, Any]) -> set[str]:
+    return set(device.get("autonomy", {}).get("operations", [])) & GRANTABLE_OPERATIONS
+
+
+def grant_autonomy(args: argparse.Namespace) -> int:
+    requested = set(args.operation or [])
+    if args.all == bool(requested):
+        raise ValueError("Specify either --all or at least one --operation")
+    if refused := sorted(requested & IRREVERSIBLE_OPERATIONS):
+        print(f"BLOCKED: irreversible operations can never be granted: {', '.join(refused)}.", file=sys.stderr)
+        return 4
+    if unknown := sorted(requested - GRANTABLE_OPERATIONS):
+        raise ValueError(f"Unsupported operations: {', '.join(unknown)}")
+    if not args.confirm:
+        print("Granting autonomy requires --confirm after an explicit user request.", file=sys.stderr)
+        return 4
+    path = state_path()
+    state = load_state(path)
+    device = require_device(state, args.id)
+    operations = sorted(granted_operations(device) | (GRANTABLE_OPERATIONS if args.all else requested))
+    device["autonomy"] = {"operations": operations, "granted_at": int(time.time())}
+    save_state(path, state)
+    print(json.dumps({"device": args.id, "operations": operations}, sort_keys=True))
+    return 0
+
+
+def revoke_autonomy(args: argparse.Namespace) -> int:
+    path = state_path()
+    state = load_state(path)
+    device = require_device(state, args.id)
+    granted = granted_operations(device)
+    operations = sorted(granted - set(args.operation or granted))
+    device.setdefault("autonomy", {})["operations"] = operations
+    save_state(path, state)
+    print(json.dumps({"device": args.id, "operations": operations}, sort_keys=True))
+    return 0
+
+
+def usage_block(device_id: str, device: dict[str, Any]) -> str:
+    """Return why AI sessions may not use the device at all, or an empty string."""
+    if not device.get("enabled", False):
+        return f"device {device_id} is disabled for AI sessions"
+    if device.get("protected", False):
+        return f"device {device_id} is protected ({device.get('protection_reason', '') or 'protected by user'})"
+    return ""
+
+
+def operation_block(device_id: str, device: dict[str, Any], operation: str, pins: list[int]) -> str:
+    """Return why the operation is not authorized, or an empty string."""
+    if operation in IRREVERSIBLE_OPERATIONS:
+        return f"operation {operation} is irreversible and is never allowed for AI sessions"
+    if operation not in READ_OPERATIONS | GRANTABLE_OPERATIONS:
+        known = ", ".join(sorted(READ_OPERATIONS | GRANTABLE_OPERATIONS))
+        return f"unknown operation {operation} (known: {known})"
+    if operation in GRANTABLE_OPERATIONS and operation not in granted_operations(device):
+        return f"operation {operation} is not granted for device {device_id}"
+    if operation == "gpio":
+        if not pins:
+            return "operation gpio requires at least one --pin"
+        unsafe = sorted(set(pins) - set(device.get("safe_gpio_pins", [])))
+        if unsafe:
+            return f"pins not declared safe for device {device_id}: {', '.join(map(str, unsafe))}"
+    return ""
+
+
+def active_lease(state: dict[str, Any], device_id: str) -> dict[str, Any] | None:
+    lease = state["leases"].get(device_id)
+    return lease if lease and lease.get("expires_at", 0) > time.time() else None
+
+
+def print_lease_conflict(device_id: str, lease: dict[str, Any]) -> None:
+    remaining = int(lease["expires_at"] - time.time())
+    print(f"LEASED: device {device_id} is in use by {lease['owner']} for up to {remaining} s.", file=sys.stderr)
+
+
+def acquire_lease(args: argparse.Namespace) -> int:
+    owner = validate_name(args.owner, "lease owner")
+    if not 1 <= args.ttl_seconds <= MAX_LEASE_SECONDS:
+        raise ValueError(f"Lease duration must be between 1 and {MAX_LEASE_SECONDS} seconds")
+    path = state_path()
+    state = load_state(path)
+    if reason := usage_block(args.id, require_device(state, args.id)):
+        print(f"BLOCKED: {reason}.", file=sys.stderr)
+        return 4
+    current = active_lease(state, args.id)
+    if current and current["owner"] != owner:
+        print_lease_conflict(args.id, current)
+        return 7
+    previous = state["leases"].get(args.id, {}).get("owner")
+    now = int(time.time())
+    lease = {"owner": owner, "acquired_at": now, "expires_at": now + args.ttl_seconds}
+    state["leases"][args.id] = lease
+    save_state(path, state)
+    taken_over = previous if previous != owner else None
+    print(json.dumps({**lease, "device": args.id, "expired_owner": taken_over}, sort_keys=True))
+    return 0
+
+
+def release_lease(args: argparse.Namespace) -> int:
+    path = state_path()
+    state = load_state(path)
+    require_device(state, args.id)
+    current = active_lease(state, args.id)
+    if current and current["owner"] != args.owner:
+        print_lease_conflict(args.id, current)
+        return 7
+    released = state["leases"].pop(args.id, None) is not None
+    save_state(path, state)
+    print(json.dumps({"device": args.id, "released": released}, sort_keys=True))
     return 0
 
 
@@ -401,13 +668,14 @@ def check_device(args: argparse.Namespace) -> int:
     if device is None:
         print(f"Unknown device id: {device_id}", file=sys.stderr)
         return 2
-    if not device.get("enabled", False):
-        print(f"BLOCKED: device {device_id} is disabled for AI sessions.", file=sys.stderr)
+    reason = usage_block(device_id, device) or operation_block(device_id, device, args.operation, args.pin)
+    if reason:
+        print(f"BLOCKED: {reason}.", file=sys.stderr)
         return 4
-    if device.get("protected", False):
-        reason = device.get("protection_reason", "") or "protected by user"
-        print(f"BLOCKED: device {device_id} is protected ({reason}).", file=sys.stderr)
-        return 4
+    lease = active_lease(state, device_id)
+    if lease and lease["owner"] != args.owner:
+        print_lease_conflict(device_id, lease)
+        return 7
     if args.port:
         matches = [port for port in discover_ports() if port_matches_path(port, args.port)]
         if not matches:
@@ -428,7 +696,13 @@ def check_device(args: argparse.Namespace) -> int:
             else:
                 print(f"BLOCKED: port {args.port} does not match the bound identity for {device_id}.", file=sys.stderr)
             return 4
-    print(json.dumps({"allowed": True, "device": device_id, "operation": args.operation}, sort_keys=True))
+    print(json.dumps({
+        "allowed": True,
+        "device": device_id,
+        "operation": args.operation,
+        "port_verified": bool(args.port),
+        "recovery": device.get("recovery", ""),
+    }, sort_keys=True))
     return 0
 
 
@@ -550,6 +824,11 @@ def probe_esp(args: argparse.Namespace) -> int:
     if not args.allow_reset:
         print("ESP bootloader probing toggles reset/boot lines and requires --allow-reset after explicit confirmation.", file=sys.stderr)
         return 4
+    state = load_state(state_path())
+    for port in discover_ports():
+        if port_matches_path(port, args.port) and (owner := protected_port_owner(state, port)):
+            print(f"BLOCKED: port {args.port} belongs to protected device {owner[0]}.", file=sys.stderr)
+            return 4
     command = find_esptool()
     if not command:
         print("esptool is unavailable; run preflight and install/configure ESP-IDF tooling first.", file=sys.stderr)
@@ -603,20 +882,27 @@ def run_command(command: list[str], timeout: float | None = None) -> subprocess.
     return subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
 
 
+def add_scope_arguments(subparser: argparse.ArgumentParser) -> None:
+    scope = subparser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--device", help="registered device id")
+    scope.add_argument("--target", help="host target (windows, linux, wsl) or, for reads, a legacy entry")
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
+    result.set_defaults(writes_state=False)
     subcommands = result.add_subparsers(dest="command", required=True)
 
     subcommands.add_parser("list-ports", help="list candidate ports without selecting one").set_defaults(handler=list_ports)
     subcommands.add_parser("list", help="show local inventory and profiles").set_defaults(handler=list_state)
 
     get_parser = subcommands.add_parser("get", help="read one saved profile without prompting or fallback")
-    get_parser.add_argument("--target", required=True)
+    add_scope_arguments(get_parser)
     get_parser.add_argument("--profile", default="runtime")
     get_parser.set_defaults(handler=get_profile)
 
     set_parser = subcommands.add_parser("set", help="save one explicitly confirmed profile")
-    set_parser.add_argument("--target", required=True)
+    add_scope_arguments(set_parser)
     set_parser.add_argument("--profile", default="runtime")
     set_parser.add_argument("--port", required=True)
     set_parser.add_argument("--baud", required=True, type=int)
@@ -626,7 +912,14 @@ def parser() -> argparse.ArgumentParser:
     set_parser.add_argument("--stop-bits", type=float)
     set_parser.add_argument("--server-id", type=int)
     set_parser.add_argument("--replace", action="store_true")
-    set_parser.set_defaults(handler=set_profile)
+    set_parser.set_defaults(handler=set_profile, writes_state=True)
+
+    adopt_parser = subcommands.add_parser("adopt-entry", help="assign one legacy target entry to its confirmed device")
+    adopt_parser.add_argument("--device", required=True)
+    adopt_parser.add_argument("--section", required=True, choices=("profiles", "endpoints"))
+    adopt_parser.add_argument("--key", required=True, help="legacy key in target:profile form")
+    adopt_parser.add_argument("--replace", action="store_true")
+    adopt_parser.set_defaults(handler=adopt_entry, writes_state=True)
 
     device_parser = subcommands.add_parser("set-device", help="save one explicitly confirmed lab device")
     device_parser.add_argument("--id", required=True)
@@ -634,12 +927,14 @@ def parser() -> argparse.ArgumentParser:
     device_parser.add_argument("--board", required=True)
     device_parser.add_argument("--description", default="")
     device_parser.add_argument("--capability", action="append", default=[])
+    device_parser.add_argument("--safe-gpio", action="append", type=int, help="pin that AI sessions may drive; repeatable")
+    device_parser.add_argument("--recovery", choices=RECOVERY_METHODS, help="how to restore the board after a failed update")
     device_parser.add_argument("--enabled", action="store_true")
     device_parser.add_argument("--replace", action="store_true")
-    device_parser.set_defaults(handler=set_device)
+    device_parser.set_defaults(handler=set_device, writes_state=True)
 
     endpoint_parser = subcommands.add_parser("set-endpoint", help="save one interface-specific network endpoint")
-    endpoint_parser.add_argument("--target", required=True)
+    add_scope_arguments(endpoint_parser)
     endpoint_parser.add_argument("--profile", required=True)
     endpoint_parser.add_argument("--protocol", required=True, choices=("http", "mqtt"))
     endpoint_parser.add_argument("--host", required=True)
@@ -647,7 +942,7 @@ def parser() -> argparse.ArgumentParser:
     endpoint_parser.add_argument("--port", type=int)
     endpoint_parser.add_argument("--requires", default="")
     endpoint_parser.add_argument("--replace", action="store_true")
-    endpoint_parser.set_defaults(handler=set_endpoint)
+    endpoint_parser.set_defaults(handler=set_endpoint, writes_state=True)
 
     protect_parser = subcommands.add_parser("protect-device", help="protect or unprotect a device from AI sessions")
     protect_parser.add_argument("--id", required=True)
@@ -655,18 +950,43 @@ def parser() -> argparse.ArgumentParser:
     protect_parser.add_argument("--unprotect", action="store_true")
     protect_parser.add_argument("--reason", default="reserved by user")
     protect_parser.add_argument("--confirm", action="store_true")
-    protect_parser.set_defaults(handler=set_device_protection)
+    protect_parser.set_defaults(handler=set_device_protection, writes_state=True)
+
+    grant_parser = subcommands.add_parser("grant-autonomy", help="record operations AI sessions may run without asking")
+    grant_parser.add_argument("--id", required=True)
+    grant_parser.add_argument("--operation", action="append", help="repeatable operation name")
+    grant_parser.add_argument("--all", action="store_true", help="grant every currently grantable operation")
+    grant_parser.add_argument("--confirm", action="store_true")
+    grant_parser.set_defaults(handler=grant_autonomy, writes_state=True)
+
+    revoke_parser = subcommands.add_parser("revoke-autonomy", help="remove some or all granted operations")
+    revoke_parser.add_argument("--id", required=True)
+    revoke_parser.add_argument("--operation", action="append", help="repeatable; omit to revoke everything")
+    revoke_parser.set_defaults(handler=revoke_autonomy, writes_state=True)
+
+    acquire_parser = subcommands.add_parser("acquire-lease", help="reserve or renew one device for one session")
+    acquire_parser.add_argument("--id", required=True)
+    acquire_parser.add_argument("--owner", required=True)
+    acquire_parser.add_argument("--ttl-seconds", type=int, default=3600)
+    acquire_parser.set_defaults(handler=acquire_lease, writes_state=True)
+
+    release_parser = subcommands.add_parser("release-lease", help="release a device reserved by this session")
+    release_parser.add_argument("--id", required=True)
+    release_parser.add_argument("--owner", required=True)
+    release_parser.set_defaults(handler=release_lease, writes_state=True)
 
     check_parser = subcommands.add_parser("check-device", help="check whether AI may use one device")
     check_parser.add_argument("--id", required=True)
     check_parser.add_argument("--operation", required=True)
     check_parser.add_argument("--port")
+    check_parser.add_argument("--owner", help="lease owner of the calling session")
+    check_parser.add_argument("--pin", action="append", type=int, default=[], help="repeatable; required for gpio")
     check_parser.set_defaults(handler=check_device)
 
     bind_parser = subcommands.add_parser("bind-device", help="bind one explicit current port USB identity to a device")
     bind_parser.add_argument("--id", required=True)
     bind_parser.add_argument("--port", required=True)
-    bind_parser.set_defaults(handler=bind_device)
+    bind_parser.set_defaults(handler=bind_device, writes_state=True)
 
     subcommands.add_parser("list-available", help="list enabled, unprotected devices usable by AI sessions").set_defaults(handler=list_available)
     subcommands.add_parser("preflight", help="check installed hardware tools without changing devices").set_defaults(handler=preflight)
@@ -686,6 +1006,9 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     try:
+        if args.writes_state:
+            with state_lock(state_path()):
+                return args.handler(args)
         return args.handler(args)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"Local-state error: {error}", file=sys.stderr)
