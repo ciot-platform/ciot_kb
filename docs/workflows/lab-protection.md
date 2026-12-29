@@ -10,7 +10,8 @@ Protection state is local user state outside Git. The repository contains only t
 
 - `enabled: true`, `protected: false`: available to an AI session for read-only operations, and for the state-changing operations in its autonomy grant;
 - `protected: true`: blocked for every AI operation, including read-only mapping, monitor, reset, flash, DFU, OTA, and configuration;
-- `enabled: false`: unavailable for test sessions until explicitly enabled.
+- `enabled: false`: unavailable for test sessions until explicitly enabled;
+- `needs_human`: set when an automatic recovery failed. Blocks every AI operation until the user checked the board and runs `clear-needs-human --id <device-id> --confirm`.
 
 Protection is stronger than capability and autonomy. A protected device remains blocked even if its capability list includes UART, HTTP, DFU, or programming, and even if operations were granted. Replacing a device entry with `set-device --replace` keeps its protection and USB binding.
 
@@ -42,7 +43,7 @@ A lease reserves one device for one session. Acquire it before the first operati
 - `python tools/local_state.py acquire-lease --id <device-id> --owner <session-name> --ttl-seconds <seconds>`
 - `python tools/local_state.py release-lease --id <device-id> --owner <session-name>`
 
-Acquiring again with the same owner renews the lease. Another owner is refused until the lease is released or expires; an expired lease can be taken over and the previous owner is reported. Do not reuse another session's owner name.
+Acquiring again with the same owner renews the lease. The `flash`, `reset`, `erase`, and `recover` commands require a lease of the calling session. Another owner is refused until the lease is released or expires; an expired lease can be taken over and the previous owner is reported. Do not reuse another session's owner name.
 
 ## Exit codes
 

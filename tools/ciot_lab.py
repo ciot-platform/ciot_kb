@@ -22,10 +22,10 @@ import ciot_fixtures as fixtures  # noqa: E402
 import local_state as lab  # noqa: E402
 from ciot_build import DEFAULT_PROJECTS, build, local_secrets  # noqa: E402
 from ciot_client import load_protocol, redact  # noqa: E402
+from ciot_flash import ESP_TARGETS, FLASH_BAUD, known_good_manifest, operate  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
 
 KB_ROOT = Path(__file__).resolve().parents[1]
-ESP_TARGETS = {"esp32", "esp32s3", "esp8266"}
 NRF_TARGETS = {"nrf52-pca10040", "nrf51", "nrf"}
 BUILD_TARGETS = tuple(DEFAULT_PROJECTS)
 PROGRAMMING = {"flash", "erase", "reset", "recover"}
@@ -355,6 +355,8 @@ def operation_reasons(
         reasons += port_problems
         if operation == "recover" and device.get("recovery", "") in ("", "manual"):
             reasons.append("no automatic recovery method is recorded for the device")
+        if operation == "recover" and not known_good_manifest(device_id).is_file():
+            reasons.append("no known-good image is saved for the device (flash --save-known-good)")
     elif operation == "monitor":
         reasons += capability_reasons(device, "monitor") + port_problems
         if not context.tools["python_packages"]["pyserial"]:
@@ -504,6 +506,23 @@ def monitor(args: argparse.Namespace) -> int:
     )
 
 
+def board_operation(args: argparse.Namespace) -> int:
+    options: dict[str, Any] = {}
+    if args.command == "flash":
+        state = lab.load_state(lab.state_path())
+        target = state["devices"].get(args.device, {}).get("target", "")
+        options["manifest_path"] = args.manifest or lab.state_path().parent / "builds" / target / "manifest.json"
+        options["keep"] = args.save_known_good
+    if args.command != "reset":
+        options["baud"] = args.baud
+    if args.command == "recover" or options.get("keep"):
+        options["protocol"] = load_protocol(str(ciot_c_path() / "scripts"))
+    source = find_repo("ciot_c")["path"]
+    known = local_secrets(Path(source)) if source else []
+    tools = {"esptool": find_esptool(find_idf(eim_files())), "nrfjprog": first_path("nrfjprog")}
+    return report_result(operate(args.command, args.device, args.owner, args.profile, tools, known, **options))
+
+
 def fixture(args: argparse.Namespace) -> int:
     try:
         if args.action == "start":
@@ -588,6 +607,24 @@ def parser() -> argparse.ArgumentParser:
     watcher.add_argument("--profile", default="runtime", help="saved serial profile")
     add_run_arguments(watcher)
     watcher.set_defaults(handler=monitor)
+    for name, text in (
+        ("flash", "write a built image to one registered board"),
+        ("reset", "restart one registered board"),
+        ("erase", "erase the whole flash of one registered board"),
+        ("recover", "erase one registered board and write its known-good image"),
+    ):
+        operator = subcommands.add_parser(name, help=text)
+        operator.add_argument("--device", required=True)
+        operator.add_argument("--owner", required=True, help="owner of the active lease")
+        operator.add_argument("--profile", default="runtime", help="saved serial profile")
+        if name != "reset":
+            operator.add_argument("--baud", type=int, default=FLASH_BAUD, help="programming speed of ESP boards")
+        if name == "flash":
+            operator.add_argument("--manifest", type=Path, help="build manifest; the default is the last example build")
+            operator.add_argument(
+                "--save-known-good", action="store_true", help="keep the image for recover, if the Core answers over UART"
+            )
+        operator.set_defaults(handler=board_operation)
     add_fixture_commands(subcommands.add_parser("fixture", help="control local HTTP and MQTT test peers"))
     return result
 

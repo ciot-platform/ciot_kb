@@ -1,34 +1,32 @@
 ---
 name: ciot-firmware-flash
-description: "Program CIOT C firmware onto ESP32 or nRF52 PCA10040. Use for flash, program, erase, or J-Link programming requests."
-argument-hint: "target=esp32|nrf52-pca10040 [artifact]"
+description: "Program, reset, erase, or recover a registered ESP32, ESP32-S3, or nRF52 PCA10040 board with CIOT C firmware. Use for flash, program, erase, reset, recovery, or J-Link programming requests."
+argument-hint: "device=<id> operation=flash|reset|erase|recover [manifest]"
 ---
 
 # CIOT Firmware Flash
 
 ## Procedure
 
-1. Identify target, artifact, and programming method explicitly.
-2. Run the target build check and confirm the artifact exists and matches the target.
-3. For UART-based ESP32 programming, load the device's saved serial profile. If absent, ask once; never default or fall back.
-4. Stop monitors or serial clients that own the port.
-5. Acquire the device lease, then run `check-device` for the exact operation (`flash`, `reset`, `erase`, or `recover`), with `--port` for serial programming. Exit code 0 authorizes it without another confirmation. If the grant is missing, stop and ask the user to grant it.
-6. For ESP32, use the existing ESP-IDF flash command/task and the confirmed port profile.
-7. For nRF52 PCA10040, use the Makefile's `nrfjprog`/J-Link flow. A runtime UART profile is not a J-Link programmer selection.
-8. Reset the target only after the programmed artifact and target are confirmed.
-9. Report success, reset result, and exact artifact, then release the lease. Do not delete old firmware recovery information.
+1. Identify the registered device ID, the operation, and the build manifest. Build first with `ciot-firmware-build` when there is no manifest for the requested source.
+2. Stop monitors or serial clients that own the port, and acquire the device lease.
+3. Run `tools/ciot_lab.py flash|reset|erase|recover --device <id> --owner <owner>`, with `--manifest <path>` for `flash`. The command checks the grant, lease, port, image, and chip itself.
+4. If the grant is missing, stop and ask the user to grant it. If no serial profile is saved, ask once for the port; never default or fall back.
+5. After `flash`, prove that the firmware runs with `tools/ciot_lab.py monitor` or a CIOT request.
+6. When a board no longer answers, run `recover`. Save a known-good image beforehand by flashing the testbench with `--save-known-good`.
+7. Report the result, the image commit, and the bundle path, then release the lease.
 
 ## Hard stops
 
-- `check-device` blocked or device leased by another session: stop;
+- result `blocked`: report the reason, do not work around it with esptool, `nrfjprog`, or `idf.py` directly;
+- `needs_human` is true: stop using the device, and never clear the mark yourself;
 - eFuse, secure boot, flash encryption, or readback protection requested: refuse;
-- saved port unavailable: stop without selecting another;
-- artifact/target mismatch: stop;
-- ambiguous `erase`/`recover` scope: ask before acting;
+- `erase` requested without a clear target device: ask before acting;
 - nRF52 DFU requested: use `ciot-nrf-dfu`, not programmer flashing.
 
 ## References
 
+- [Firmware flash and recovery](../../../docs/workflows/firmware-flash.md)
 - [ESP32](../../../docs/platforms/esp32.md)
 - [nRF52 PCA10040](../../../docs/platforms/nrf52-pca10040.md)
 - [Serial-port policy](../../../docs/workflows/serial-port.md)

@@ -32,6 +32,11 @@ class ResourceTests(unittest.TestCase):
         protos = self.repo / "scripts" / "ciot" / "proto" / "v2"
         protos.mkdir(parents=True)
         (protos / "msg_pb2.py").touch()
+        self.known_good = self.repo / "scripts" / "known-good.json"
+        self.known_good.touch()
+        patcher = mock.patch.object(ciot_lab, "known_good_manifest", return_value=self.known_good)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def context(self, **changes):
         names = (
@@ -91,6 +96,12 @@ class ResourceTests(unittest.TestCase):
         blocked = {name for name, item in operations.items() if item["status"] == "blocked"}
         self.assertEqual(blocked, {"dfu"})
         self.assertEqual(set(operations), local_state.READ_OPERATIONS | local_state.GRANTABLE_OPERATIONS)
+
+    def test_recover_needs_a_known_good_image(self) -> None:
+        self.known_good.unlink()
+        operations = self.report({"esp-a": self.board(1)})["devices"]["esp-a"]["operations"]
+        self.assertIn("known-good", self.blocked(operations["recover"]))
+        self.assertEqual(operations["flash"], {"status": "runnable"})
 
     def test_every_blocked_entry_has_a_reason(self) -> None:
         bare = {"target": "esp32", "board": "devkit", "enabled": True}

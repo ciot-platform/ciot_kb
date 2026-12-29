@@ -30,6 +30,12 @@ WIFI_SETTINGS = Path("examples") / "common" / "wifi_settings.local.h"
 SOFTDEVICE = Path("components") / "softdevice" / "s132" / "hex" / "s132_nrf52_7.2.0_softdevice.hex"
 # Values that belong to the chip of the source configuration, not to the project.
 CHIP_CONFIG = re.compile(r"CONFIG_(IDF_TARGET|IDF_FIRMWARE|SOC_)")
+# Options whose firmware writes eFuses by itself.
+IRREVERSIBLE_CONFIG = re.compile(
+    r"^CONFIG_(SECURE_BOOT|SECURE_BOOT_V[12]_ENABLED|SECURE_FLASH_ENC_ENABLED|SECURE_DISABLE_ROM_DL_MODE"
+    r"|SECURE_ENABLE_SECURE_ROM_DL_MODE|BOOTLOADER_APP_ANTI_ROLLBACK|NVS_SEC_KEY_PROTECT_USING_HMAC)=y\s*$",
+    re.MULTILINE,
+)
 
 
 class BuildFailed(Exception):
@@ -206,6 +212,11 @@ class Builder:
         copy.write_text(text, encoding="utf-8")
         return copy
 
+    def note_irreversible_options(self) -> None:
+        """Read the configuration after the build, which is when it is complete."""
+        text = (self.output / "sdkconfig").read_text(encoding="utf-8")
+        self.configuration["irreversible"] = sorted(set(IRREVERSIBLE_CONFIG.findall(text)))
+
     def esp_idf(self) -> list[dict[str, Any]]:
         idf = self.tools["esp_idf"][0]
         self.toolchain = {"esp_idf": {"path": idf["path"], "version": idf["version"]}}
@@ -230,6 +241,7 @@ class Builder:
         if chip != self.target:
             raise BuildFailed(f"the build produced an image for {chip}")
         self.configuration["flash_settings"] = flasher["flash_settings"]
+        self.note_irreversible_options()
         images = sorted(flasher["flash_files"].items(), key=lambda item: int(item[0], 16))
         return [
             *(artifact(self.build / name, "flash", offset=offset) for offset, name in images),
@@ -245,6 +257,7 @@ class Builder:
             self.tools["make"]["path"], f"-j{os.cpu_count() or 1}", f"BUILD_DIR_BASE={self.build.as_posix()}",
             f"SDKCONFIG={config.as_posix()}", "all",
         ], cwd=self.project)
+        self.note_irreversible_options()
         images = [*sorted(self.build.glob("*.bin")), self.build / "bootloader" / "bootloader.bin"]
         elves = sorted(self.build.glob("*.elf"))
         if len(images) < 2 or not elves:

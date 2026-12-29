@@ -419,6 +419,7 @@ def set_device(args: argparse.Namespace) -> int:
     if (device.get("target"), device.get("board")) != (args.target, args.board):
         # Grants and pins were confirmed for the previous hardware, not for this one.
         device.update({"autonomy": {"operations": []}, "safe_gpio_pins": [], "recovery": ""})
+        device.pop("hardware_id", None)
     device.update(
         {
             "target": args.target,
@@ -522,6 +523,8 @@ def usage_block(device_id: str, device: dict[str, Any]) -> str:
         return f"device {device_id} is disabled for AI sessions"
     if device.get("protected", False):
         return f"device {device_id} is protected ({device.get('protection_reason', '') or 'protected by user'})"
+    if problem := device.get("needs_human"):
+        return f"device {device_id} needs a person ({problem.get('reason', '')})"
     return ""
 
 
@@ -541,6 +544,18 @@ def operation_block(device_id: str, device: dict[str, Any], operation: str, pins
         if unsafe:
             return f"pins not declared safe for device {device_id}: {', '.join(map(str, unsafe))}"
     return ""
+
+
+def clear_needs_human(args: argparse.Namespace) -> int:
+    if not args.confirm:
+        print("Clearing needs_human requires --confirm after the user checked the board.", file=sys.stderr)
+        return 4
+    path = state_path()
+    state = load_state(path)
+    cleared = require_device(state, args.id).pop("needs_human", None)
+    save_state(path, state)
+    print(json.dumps({"cleared": cleared, "device": args.id}, sort_keys=True))
+    return 0
 
 
 def active_lease(state: dict[str, Any], device_id: str) -> dict[str, Any] | None:
@@ -656,6 +671,8 @@ def bind_device(args: argparse.Namespace) -> int:
     if identity not in identities:
         identities.append(identity)
     device["usb_instance_ids"] = identities
+    # The user may be binding a replacement board, so its chip is learned again.
+    device.pop("hardware_id", None)
     save_state(path, state)
     print(json.dumps({"bound": True, "device": device_id, "port": args.port, "usb_instance_id": identity}, sort_keys=True))
     return 0
@@ -832,7 +849,7 @@ def probe_esp(args: argparse.Namespace) -> int:
     if not command:
         print("esptool is unavailable; run preflight and install/configure ESP-IDF tooling first.", file=sys.stderr)
         return 5
-    result = run_command([*command, "--port", args.port, "--baud", str(args.baud), "chip-id"], 30)
+    result = run_command([*command, "--port", args.port, "--baud", str(args.baud), "chip_id"], 30)
     output = (result.stdout + "\n" + result.stderr).strip()
     chip = parse_esptool_chip(output)
     success = result.returncode == 0 and bool(chip)
@@ -962,6 +979,11 @@ def parser() -> argparse.ArgumentParser:
     revoke_parser.add_argument("--id", required=True)
     revoke_parser.add_argument("--operation", action="append", help="repeatable; omit to revoke everything")
     revoke_parser.set_defaults(handler=revoke_autonomy, writes_state=True)
+
+    clear_parser = subcommands.add_parser("clear-needs-human", help="allow a board again after a person repaired it")
+    clear_parser.add_argument("--id", required=True)
+    clear_parser.add_argument("--confirm", action="store_true")
+    clear_parser.set_defaults(handler=clear_needs_human, writes_state=True)
 
     acquire_parser = subcommands.add_parser("acquire-lease", help="reserve or renew one device for one session")
     acquire_parser.add_argument("--id", required=True)
