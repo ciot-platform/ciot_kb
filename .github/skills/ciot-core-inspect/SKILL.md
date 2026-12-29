@@ -16,9 +16,11 @@ argument-hint: "target=... transport=uart|http|mqtt iface=<name> operation=get-c
 6. For info, use `ciot_get_info`/Core aggregate behavior unless the iface explicitly exposes its own info operation.
 7. Decode and report status/error/state without exposing credentials or secret config fields.
 8. If the Core remains busy, report the pending request/timeout instead of sending unrelated requests on the same channel.
+9. For GPIO and for a restart through SYS, use `tools/ciot_lab.py gpio` and `restart` instead of building the requests. Report the `evidence` level with the result: `simulated` says nothing about a physical pin.
 
 ## References
 
+- [Hardware control](../../../docs/workflows/hardware-control.md)
 - [CIOT Core](../../../docs/core.md)
 - [UART](../../../docs/interfaces/uart.md)
 - [HTTP](../../../docs/interfaces/http.md)
