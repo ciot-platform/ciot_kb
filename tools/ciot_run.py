@@ -25,6 +25,7 @@ from ciot_client import CiotClient, Redactor, TransportError, UartTransport  # n
 MAX_LOG_BYTES = 5 * 1024 * 1024
 MAX_LINE_BYTES = 8192
 MAX_FAULTS = 10
+MAX_HISTORY = 5000
 LINES_BEFORE, LINES_AFTER = 10, 20
 BOOT_LOOP = 3
 INCOMPLETE_LINE = "<incomplete line omitted>\n"
@@ -57,7 +58,10 @@ class Recorder:
         self.missing = {text: re.compile(text) for text in expected}
         self.faults: list[dict[str, Any]] = []
         self.boots = 0
+        # Starts that the caller asked for do not count as a boot loop.
+        self.requested_boots = 0
         self.lines = 0
+        self.history: deque[tuple[int, str]] = deque(maxlen=MAX_HISTORY)
         self.truncated = False
         self._file = path.open("w", encoding="utf-8", newline="\n")
         self._size = 0
@@ -85,6 +89,7 @@ class Recorder:
         self.lines += 1
         safe = self.redactor.lines(raw.replace(b"\r", b""))
         self._inspect(raw.decode("utf-8", errors="replace"), safe)
+        self.history.append((self.lines, safe.rstrip("\n")))
         self._write(safe)
 
     def _inspect(self, text: str, safe: str) -> None:
@@ -141,7 +146,7 @@ class Run:
         for fault in recorder.faults:
             fault.pop("pending")
             failed.append(f"{fault['kind']} reported at log line {fault['line']}")
-        if recorder.boots >= BOOT_LOOP:
+        if recorder.boots - recorder.requested_boots >= BOOT_LOOP:
             failed.append(f"boot loop: {recorder.boots} starts in {round(time.monotonic() - self._clock)} s")
         if not blocked:
             failed += [f"expected output was not seen: {text}" for text in recorder.missing]
@@ -188,6 +193,36 @@ def find_program(manifest_path: Path, target: str, name: str) -> tuple[dict[str,
     return manifest, path
 
 
+class HostProgram:
+    """One process in its own folder, whose output goes to the recorder of a run."""
+
+    def __init__(self, run: Run, program: Path) -> None:
+        work = run.path / "work"
+        work.mkdir()
+        # Without a terminal, the C library holds back output that is lost when the program is stopped.
+        buffering = [stdbuf, "-oL", "-eL"] if (stdbuf := shutil.which("stdbuf")) and os.name != "nt" else []
+        self.process = subprocess.Popen(
+            [*buffering, str(program)],
+            cwd=work,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=PROCESS_GROUP,
+        )
+        self._recorder = run.recorder
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        assert self.process.stdout is not None
+        while data := self.process.stdout.read1(65536):  # type: ignore[attr-defined]
+            self._recorder.feed(data)
+
+    def stop(self) -> None:
+        stop(self.process)
+        self._reader.join(timeout=5)
+
+
 def run_program(
     target: str, name: str, manifest_path: Path, seconds: float, expected: list[str], known: Iterable[str]
 ) -> dict[str, Any]:
@@ -201,42 +236,22 @@ def run_program(
     details = {"target": target, "program": str(program), "source": manifest["source"], "exit_code": None}
     run = Run("run", name, redactor, expected, details)
     shutil.copyfile(manifest_path, run.path / "build.json")
-    work = run.path / "work"
-    work.mkdir()
-    # Without a terminal, the C library holds back output that is lost when the program is stopped.
-    buffering = [stdbuf, "-oL", "-eL"] if (stdbuf := shutil.which("stdbuf")) and os.name != "nt" else []
     failed: list[str] = []
     blocked: list[str] = []
     try:
-        process = subprocess.Popen(
-            [*buffering, str(program)],
-            cwd=work,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            creationflags=PROCESS_GROUP,
-        )
+        host = HostProgram(run, program)
     except OSError as error:
         return run.finish(failed, [f"the program could not start: {error}"])
-
-    def read() -> None:
-        assert process.stdout is not None
-        while data := process.stdout.read1(65536):
-            run.recorder.feed(data)
-
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
     try:
-        details["exit_code"] = process.wait(timeout=seconds)
-        if process.returncode:
-            failed.append(f"the program ended with exit code {process.returncode}")
+        details["exit_code"] = host.process.wait(timeout=seconds)
+        if host.process.returncode:
+            failed.append(f"the program ended with exit code {host.process.returncode}")
     except subprocess.TimeoutExpired:
         pass
     except KeyboardInterrupt:
         blocked.append("the run was interrupted")
     finally:
-        stop(process)
-        reader.join(timeout=5)
+        host.stop()
     details["stopped_after_timeout"] = details["exit_code"] is None and not blocked
     return run.finish(failed, blocked)
 

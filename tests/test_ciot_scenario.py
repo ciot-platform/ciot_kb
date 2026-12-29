@@ -1,0 +1,273 @@
+import json
+import sys
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tools")]
+
+import ciot_fixtures  # noqa: E402
+import ciot_scenario as runner  # noqa: E402
+import local_state as lab  # noqa: E402
+from test_ciot_control import HAS_IDENTITY, PROTOCOL, ControlCase, Firmware  # noqa: E402
+
+BUILD_ID = "12345678-aaaa"
+CONFIGURE = {"do": "gpio_configure", "pins": {"${pin1}": "output"}}
+SET_HIGH = {"do": "gpio_set", "pins": {"${pin1}": "high"}}
+
+
+def scenario(*steps: dict, **values) -> dict:
+    return {
+        "schema": 1, "name": "sample", "suite": "core", "covers": "Something.", "targets": ["esp32"],
+        "steps": list(steps) or [{"do": "read", "iface": "SYS", "data": "info"}], **values,
+    }
+
+
+class ValidationTests(unittest.TestCase):
+    def check(self, value: dict) -> None:
+        runner.validate(value, "sample", PROTOCOL)
+
+    def assert_invalid(self, value: dict, text: str) -> None:
+        with self.assertRaises(runner.Invalid) as caught:
+            self.check(value)
+        self.assertIn(text, str(caught.exception))
+
+    def test_every_scenario_of_the_repository_is_valid(self) -> None:
+        for path in runner.SCENARIOS.glob("*.json"):
+            with self.subTest(path.name):
+                runner.load(path, PROTOCOL)
+
+    def test_file_structure(self) -> None:
+        self.check(scenario())
+        self.assert_invalid(scenario(schema=2), "unsupported schema")
+        self.assert_invalid(scenario(name="other"), "file name")
+        self.assert_invalid(scenario(shell="dir"), "unknown fields: shell")
+        self.assert_invalid(scenario(targets=["toaster"]), "targets must be")
+        self.assert_invalid(scenario(timeout_seconds=0), "timeout_seconds")
+        self.assert_invalid(scenario(known_issues=[{"issue": "x"}]), "known_issues")
+
+    def test_only_known_steps_and_fields(self) -> None:
+        for step, text in (
+            ({"do": "shell", "command": "dir"}, "unknown step shell"),
+            ({"do": "erase"}, "unknown step erase"),
+            ({"do": "read", "iface": "SYS"}, "needs data"),
+            ({"do": "read", "iface": "SYS", "data": "info", "command": "dir"}, "has no command"),
+            ({"do": "read", "iface": "TOASTER", "data": "info"}, "unknown interface"),
+            ({"do": "read", "iface": "SYS", "data": "info", "expect": {"info.color": 1}}, "unknown field"),
+            ({"do": "read", "iface": "SYS", "data": "info", "expect_error": "ERR_COLOR"}, "unknown error"),
+            ({"do": "read", "iface": "SYS", "data": "${secret}"}, "unknown placeholder"),
+            ({"do": "send", "iface": "OTA", "data": {"config": {"link": "x"}}}, "no field link"),
+            ({"do": "send", "iface": "OTA", "data": {"config": {"force": "yes"}}}, "OtaCfg.force"),
+            ({"do": "expect_log", "pattern": "("}, "step 1"),
+            ({"do": "fixture_set", "id": "peer", "online": False}, "was not started"),
+        ):
+            with self.subTest(step):
+                self.assert_invalid(scenario(step), text)
+
+    def test_steps_with_their_own_checks_cannot_be_bypassed(self) -> None:
+        self.assert_invalid(scenario({"do": "send", "iface": "SYS", "data": {"request": {"cmd": "SYS_REQ_CMD_RESTART"}}}), "use restart")
+        self.assert_invalid(scenario({"do": "send", "iface": "GPIO", "data": {"config": {}}}), "use gpio_configure")
+        self.assert_invalid(scenario({"do": "gpio_set", "pins": {"6": "high"}}), "pins must be")
+        self.assert_invalid(scenario({"do": "send", "iface": "UART", "data": {"config": {"num": 1}}}), "must name rx")
+
+    def test_a_scenario_must_prove_something_on_each_target(self) -> None:
+        self.assert_invalid(scenario({"do": "build"}, {"do": "deploy"}), "no step proves anything on esp32")
+        check = {"do": "read", "iface": "SYS", "data": "info", "on": "board"}
+        self.assert_invalid(scenario(check, targets=["esp32", "windows"]), "proves anything on windows")
+        self.assert_invalid(scenario({"do": "restart"}, {"do": "read", "iface": "SYS", "data": "info"}, targets=["windows"]), "needs a board")
+
+
+class ValueTests(unittest.TestCase):
+    def test_absent_data_never_matches(self) -> None:
+        data = PROTOCOL.MsgData()
+        data.mqtt_client.status.state = 0
+        found = runner.field_value(data.mqtt_client, "status.state")
+        self.assertTrue(runner.matches(found, "MQTT_CLIENT_STATE_DISCONNECTED"))
+        self.assertIsNone(runner.field_value(data.mqtt_client, "config.qos"))
+        self.assertIsNone(runner.field_value(data.mqtt_client, "status.error.code"))
+        self.assertFalse(runner.matches(None, 0))
+        self.assertFalse(runner.matches(None, {"not": 1}))
+
+    def test_matchers(self) -> None:
+        self.assertTrue(runner.matches(5, {"min": 5, "max": 5}))
+        self.assertFalse(runner.matches(5, {"min": 6}))
+        self.assertFalse(runner.matches("a", {"not": "a"}))
+        self.assertTrue(runner.matches(b"\xc0\x00\x02\x01", {"ip": "192.0.2.1"}))
+        self.assertTrue(runner.matches(b"hello", "hello"))
+        self.assertTrue(runner.matches(b"hello", {"size": 5, "match": "^he"}))
+
+
+class RunnerTests(ControlCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.firmware = TestbenchFirmware()
+        self.operations: list[str] = []
+        self.operate_result = {"result": "pass", "reasons": [], "bundle": "x"}
+        self.change(autonomy={"operations": ["flash", "gpio", "reset"]})
+        self.services = SimpleNamespace(
+            protocol=PROTOCOL, known=[], build_reasons=lambda target: [], build=self.build, operate=self.operate,
+            repository=lambda: {"path": "p", "commit": "c", "dirty": False}, wifi=lambda: None,
+        )
+        if not HAS_IDENTITY:
+            patcher = mock.patch.object(runner.Runner, "running_build", return_value=BUILD_ID)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def build(self, target: str, project: str, seconds: float) -> dict:
+        self.operations.append("build")
+        path = runner.manifest_path(target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        manifest = {"result": "pass", "build_id": BUILD_ID, "source": self.services.repository(), "artifacts": [], "reasons": []}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return manifest
+
+    def operate(self, operation: str, device_id: str, owner: str, manifest: Path) -> dict:
+        self.operations.append(operation)
+        return self.operate_result
+
+    def play(self, *steps: dict, **values) -> dict:
+        value = scenario({"do": "build"}, {"do": "deploy"}, *steps, **values)
+        runner.validate(value, "sample", PROTOCOL)
+        return runner.run_scenario({**value, "sha256": "0"}, runner.Options("esp32", "board", "me"), self.services)
+
+    def leases(self) -> dict:
+        return lab.load_state(self.state)["leases"]
+
+    def test_pass_has_evidence_and_leaves_a_clean_board(self) -> None:
+        result = self.play(CONFIGURE, SET_HIGH)
+        self.assertEqual(result["result"], "pass", result)
+        self.assertEqual(result["evidence"], ["api_reported"])
+        self.assertEqual(self.operations, ["build", "flash", "reset"])
+        self.assertTrue((Path(result["bundle"]) / "summary.json").is_file())
+        # The session had this lease before, so it keeps it.
+        self.assertIn("board", self.leases())
+
+    def test_new_lease_is_released(self) -> None:
+        state = lab.load_state(self.state)
+        state["leases"] = {}
+        lab.save_state(self.state, state)
+        self.assertEqual(self.play(CONFIGURE)["result"], "pass")
+        self.assertEqual(self.leases(), {})
+
+    def test_defect_is_a_failure_and_cleanup_still_runs(self) -> None:
+        self.firmware.ignore_sets = True
+        issue = {"issue": "a/b#1", "targets": ["esp32"], "effect": "The state does not change."}
+        result = self.play(CONFIGURE, SET_HIGH, CONFIGURE, cleanup=[CONFIGURE], known_issues=[issue])
+        self.assertEqual(result["result"], "fail", result)
+        self.assertEqual(result["known_issues"], [issue])
+        self.assertEqual([step["step"] for step in result["steps"]][-2:], ["step 4 (gpio_set)", "cleanup step 1 (gpio_configure)"])
+        self.assertEqual(self.operations[-1], "reset")
+
+    def test_missing_resources_are_blocked_before_the_board_is_touched(self) -> None:
+        cases = (
+            ({"autonomy": {"operations": ["flash"]}}, "not granted"),
+            ({"safe_gpio_pins": []}, "safe GPIO pins"),
+            ({"protected": True}, "protected"),
+        )
+        for values, text in cases:
+            with self.subTest(text):
+                before = lab.load_state(self.state)["devices"]["board"]
+                self.change(**values)
+                result = self.play(CONFIGURE)
+                self.assertEqual(result["result"], "blocked", result)
+                self.assertIn(text, " ".join(result["reasons"]))
+                self.change(**{"protected": False, **{key: before[key] for key in values if key in before}})
+        self.assertEqual((self.operations, self.firmware.opened), ([], 0))
+
+    def test_missing_input_fixture_address_and_wifi_are_blocked(self) -> None:
+        self.change(autonomy={"operations": ["flash", "gpio", "reset", "configure"]})
+        wifi = {"do": "send", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${inputs.pass}"}}}
+        fixture = {"do": "fixture_start", "id": "peer", "kind": "http"}
+        result = self.play(fixture, wifi, inputs={"pass": "A test value."})
+        self.assertEqual(result["result"], "blocked")
+        for text in ("--bind", "input pass is missing", "no test Wi-Fi"):
+            self.assertIn(text, " ".join(result["reasons"]))
+        self.assertEqual(self.operations, [])
+
+    def test_uart_pins_must_be_safe(self) -> None:
+        self.change(autonomy={"operations": ["flash", "gpio", "reset", "configure"]})
+        pins = {"rx": 6, "tx": 4, "rts": -1, "cts": -1}
+        result = self.play({"do": "send", "iface": "UART", "data": {"config": {"num": 1, "gpio": pins}}})
+        self.assertEqual(result["result"], "blocked", result)
+        self.assertIn("not declared safe", " ".join(result["reasons"]))
+
+    def test_other_target_is_not_applicable(self) -> None:
+        value = {**scenario(), "sha256": "0"}
+        result = runner.run_scenario(value, runner.Options("windows"), self.services)
+        self.assertEqual(result["result"], "not_applicable")
+
+    def test_wrong_running_build_is_a_failure(self) -> None:
+        with mock.patch.object(runner.Runner, "running_build", return_value="older"):
+            result = self.play(CONFIGURE)
+        self.assertEqual(result["result"], "fail", result)
+        self.assertIn("older is running", result["reasons"][0])
+
+    def test_unknown_running_build_is_blocked(self) -> None:
+        with mock.patch.object(runner.Runner, "running_build", return_value=""):
+            self.assert_blocked(self.play(CONFIGURE), "does not report a build ID")
+
+    def test_timeout_and_interruption_still_clean_up(self) -> None:
+        with mock.patch.object(runner.ciot_control, "configure", side_effect=KeyboardInterrupt):
+            result = self.play(CONFIGURE)
+        self.assert_blocked(result, "interrupted")
+        self.assertEqual(self.operations[-1], "reset")
+
+        def slow(*args) -> None:
+            configure(*args)
+            self.clock += 1000
+
+        self.clock = 0.0
+        configure, real = runner.ciot_control.configure, time.monotonic
+        with mock.patch.object(runner.ciot_control, "configure", side_effect=slow), mock.patch.object(
+            runner.time, "monotonic", side_effect=lambda: real() + self.clock
+        ):
+            result = self.play({**CONFIGURE}, SET_HIGH, timeout_seconds=600)
+        self.assertEqual(result["result"], "fail", result)
+        self.assertIn("time of the scenario ended", " ".join(result["reasons"]))
+        self.assertEqual(self.operations[-1], "reset")
+
+    def test_failed_cleanup_is_not_a_pass(self) -> None:
+        def operate(operation: str, *_) -> dict:
+            passed = operation == "flash"
+            return {"result": "pass" if passed else "fail", "reasons": [] if passed else ["no answer"], "bundle": ""}
+
+        self.services.operate = operate
+        self.assert_blocked(self.play(CONFIGURE), "cleanup: reset: no answer")
+
+    def test_fixture_is_stopped_and_its_events_are_evidence(self) -> None:
+        value = scenario({"do": "build"}, {"do": "deploy"}, {"do": "fixture_start", "id": "peer", "kind": "http"},
+                         {"do": "fixture_events", "id": "peer", "event": "request", "max": 0})
+        options = runner.Options("esp32", "board", "me", bind="192.0.2.9")
+        fixture = {"id": "f1", "url": "http://x", "bind": "x", "port": 1, "files": {}, "events_file": str(self.state) + ".none"}
+        start = mock.patch.object(ciot_fixtures, "start", return_value=fixture)
+        with start, mock.patch.object(ciot_fixtures, "stop") as stop:
+            result = runner.run_scenario({**value, "sha256": "0"}, options, self.services)
+        self.assertEqual(result["evidence"], ["observed"], result)
+        stop.assert_called_once_with("f1", "me")
+
+    def test_build_is_reused_only_for_the_same_clean_commit(self) -> None:
+        self.build("esp32", "", 0)
+        self.operations.clear()
+        options = runner.Options("esp32", "board", "me", reuse_build=True)
+        value = {**scenario({"do": "build"}, {"do": "deploy"}, CONFIGURE), "sha256": "0"}
+        self.assertEqual(runner.run_scenario(value, options, self.services)["result"], "pass")
+        self.assertEqual(self.operations, ["reset"])
+        self.services.repository = lambda: {"path": "p", "commit": "c", "dirty": True}
+        runner.run_scenario(value, options, self.services)
+        self.assertIn("build", self.operations)
+
+
+class TestbenchFirmware(Firmware):
+    __test__ = False
+
+    def read(self, iface: int, kind: int, data) -> None:
+        super().read(iface, kind, data)
+        if HAS_IDENTITY and data.WhichOneof("type") == "sys" and data.sys.WhichOneof("type") == "info":
+            data.sys.info.build_id = BUILD_ID
+
+
+if __name__ == "__main__":
+    unittest.main()

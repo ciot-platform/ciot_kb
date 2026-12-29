@@ -41,7 +41,7 @@ Each run has its own folder in `runs`, next to the local state file and outside 
 | `build.json` | Copy of the build manifest, for host programs and for `flash` and `recover` |
 | `work/` | Working directory of the host program |
 
-The [flash](firmware-flash.md) and [hardware control](hardware-control.md) commands keep the same kind of bundle.
+The [flash](firmware-flash.md), [hardware control](hardware-control.md), and [scenario](scenarios.md) commands keep the same kind of bundle. The evidence levels are explained with the scenarios.
 
 A monitor bundle does not tell which image is on the board. Files that a program writes to `work/` are not redacted.
 

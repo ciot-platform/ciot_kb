@@ -25,6 +25,14 @@ from ciot_client import load_protocol, redact  # noqa: E402
 from ciot_control import BLINK_MS, HOST_URL, control  # noqa: E402
 from ciot_flash import ESP_TARGETS, FLASH_BAUD, known_good_manifest, operate  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
+from ciot_scenario import (  # noqa: E402
+    SCENARIOS,
+    TARGETS,
+    Options,
+    Services,
+    load,
+    run_scenario,
+)
 
 KB_ROOT = Path(__file__).resolve().parents[1]
 NRF_TARGETS = {"nrf52-pca10040", "nrf51", "nrf"}
@@ -32,7 +40,7 @@ BUILD_TARGETS = tuple(DEFAULT_PROJECTS)
 PROGRAMMING = {"flash", "erase", "reset", "recover"}
 DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
 VERSION = re.compile(r"\d+\.\d+(?:\.\d+)*[a-z]?")
-EXIT_CODES = {"pass": 0, "blocked": 5, "fail": 6}
+EXIT_CODES = {"pass": 0, "blocked": 5, "not_applicable": 5, "fail": 6}
 MAX_RUN_SECONDS = 3600
 
 
@@ -561,6 +569,79 @@ def pin_state(value: str) -> tuple[int, str]:
     return pin_number(number), state
 
 
+def scenario_services(source: Path, protocol: Any) -> Services:
+    context = Context(host_target(), find_tools(), {"ciot_c": find_repo("ciot_c")}, ports=[])
+    known = local_secrets(source)
+    tools = {"esptool": find_esptool(context.tools["esp_idf"]), "nrfjprog": first_path("nrfjprog")}
+
+    def repository() -> dict[str, Any]:
+        return find_repo("ciot_c")
+
+    def program(operation: str, device_id: str, owner: str, manifest: Path) -> dict[str, Any]:
+        options = {"manifest_path": manifest} if operation == "flash" else {}
+        return operate(operation, device_id, owner, "runtime", tools, known, **options)
+
+    return Services(
+        protocol=protocol,
+        known=known,
+        build=lambda target, project, seconds: build(target, project, None, context.tools, repository, seconds),
+        build_reasons=lambda target: build_reasons(target, context),
+        operate=program,
+        repository=repository,
+        wifi=lambda: fixtures.wifi_credentials(source),
+    )
+
+
+def scenario(args: argparse.Namespace) -> int:
+    source = ciot_c_path()
+    protocol = load_protocol(str(source / "scripts"))
+    names = getattr(args, "name", []) or sorted(path.stem for path in SCENARIOS.glob("*.json"))
+    # Everything is checked first, so a mistake in the last file is found before the first one runs.
+    loaded = [load(SCENARIOS / f"{lab.validate_name(name, 'scenario name')}.json", protocol) for name in names]
+    if args.suite:
+        loaded = [item for item in loaded if item["suite"] == args.suite]
+        if not loaded:
+            raise ValueError(f"no scenario belongs to the suite {args.suite}")
+    if args.action == "list":
+        fields = ("name", "suite", "covers", "targets", "known_issues", "inputs")
+        print(json.dumps([{key: item[key] for key in fields if key in item} for item in loaded], indent=2))
+        return 0
+    if not args.name and not args.suite:
+        raise ValueError("name the scenarios to run, or select a suite with --suite")
+    target = host_target()
+    if args.device:
+        if not args.owner:
+            raise ValueError("--owner is required with --device")
+        device = lab.load_state(lab.state_path())["devices"].get(args.device)
+        if device is None:
+            raise ValueError(f"unknown device id: {args.device}")
+        target = device["target"]
+    inputs = dict(args.input)
+    if unknown := set(inputs) - {name for item in loaded for name in item.get("inputs", {})}:
+        raise ValueError(f"no selected scenario has the input {', '.join(sorted(unknown))}")
+    options = Options(
+        target, args.device, args.owner or "", args.transport, args.profile, args.bind, inputs, args.reuse_build
+    )
+    services = scenario_services(source, protocol)
+    results: list[dict[str, Any]] = []
+    for item in loaded:
+        results.append(run_scenario(item, options, services))
+        if "interrupted" in " ".join(results[-1].get("reasons", [])):
+            break
+    found = {result["result"] for result in results}
+    overall = next(name for name in ("fail", "blocked", "pass", "not_applicable") if name in found)
+    if len(results) == 1:
+        return report_result(results[0])
+    return report_result({"result": overall, "scenarios": results})
+
+
+def scenario_input(value: str) -> tuple[str, str]:
+    name, separator, text = value.partition("=")
+    if not separator or not name or not text:
+        raise argparse.ArgumentTypeError(f"expected NAME=VALUE, not {value}")
+    return name, text
+
+
 def fixture(args: argparse.Namespace) -> int:
     try:
         if args.action == "start":
@@ -665,7 +746,27 @@ def parser() -> argparse.ArgumentParser:
         operator.set_defaults(handler=board_operation)
     add_control_commands(subcommands)
     add_fixture_commands(subcommands.add_parser("fixture", help="control local HTTP and MQTT test peers"))
+    add_scenario_commands(subcommands.add_parser("scenario", help="check and run the scenarios of this repository"))
     return result
+
+
+def add_scenario_commands(group: argparse.ArgumentParser) -> None:
+    group.set_defaults(handler=scenario)
+    actions = group.add_subparsers(dest="action", required=True)
+    lister = actions.add_parser("list", help="check every scenario file and list what it covers")
+    lister.add_argument("--suite")
+    runner = actions.add_parser("run", help="run scenarios on this host, or on one registered board")
+    runner.add_argument("name", nargs="*")
+    runner.add_argument("--suite", help="run every scenario of one suite")
+    runner.add_argument("--device", help="registered board; the default is a host program")
+    runner.add_argument("--owner", help="lease owner; an existing lease is kept, a new one is released at the end")
+    runner.add_argument("--transport", choices=("uart", "http"), default="uart", help="for registered boards")
+    runner.add_argument("--profile", help="saved serial or endpoint profile")
+    runner.add_argument("--bind", default=fixtures.LOOPBACK, help="IPv4 address of this host that the target can reach")
+    runner.add_argument("--input", type=scenario_input, action="append", default=[], metavar="NAME=VALUE")
+    runner.add_argument(
+        "--reuse-build", action="store_true", help="skip the build, and the flash, when the same clean commit is already there"
+    )
 
 
 def add_control_commands(subcommands: Any) -> None:
