@@ -10,7 +10,7 @@ argument-hint: "target=esp32 url=<firmware-url> artifact=<validated-artifact>"
 
 1. Confirm the selected target has `supported` OTA in the capability matrix. Reject nRF52 OTA and direct the user to `ciot-nrf-dfu`.
 2. Capture current Core info and firmware version.
-3. Validate target, partition/artifact compatibility, URL reachability from the device, and rollback/recovery plan.
+3. Validate target, partition/artifact compatibility, URL reachability from the device, and rollback/recovery plan. An `http` network fixture can serve the image from this host.
 4. Acquire the device lease and run `check-device --operation ota` immediately before sending the OTA start request. If the grant is missing, stop and ask the user to grant it.
 5. Start through the CIOT OTA interface and monitor state/progress/errors until a terminal state.
 6. Never start a second OTA while one is active.
@@ -29,5 +29,6 @@ argument-hint: "target=esp32 url=<firmware-url> artifact=<validated-artifact>"
 ## References
 
 - [OTA workflow](../../../docs/workflows/ota.md)
+- [Network fixtures](../../../docs/workflows/network-fixtures.md)
 - [Capability matrix](../../../docs/capabilities.md)
 - [Lab protection, grants, and leases](../../../docs/workflows/lab-protection.md)
