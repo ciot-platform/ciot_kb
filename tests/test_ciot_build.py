@@ -1,0 +1,225 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import ciot_build  # noqa: E402
+import ciot_lab  # noqa: E402
+
+HOST = ciot_lab.host_target()
+CMAKE = "\n".join((
+    "cmake_minimum_required(VERSION 3.10...3.25)",
+    "project(sample C)",
+    "enable_testing()",
+    "add_executable(sample main.c)",
+    "add_test(NAME sample COMMAND sample)",
+))
+MAIN = """#include <stdio.h>
+#include "examples/common/wifi_settings.local.h"
+int main(void) { printf("3 Tests %d Failures 1 Ignored\\n", FAILURES); return FAILURES; }
+"""
+
+
+def host_tools():
+    return {
+        "cmake": ciot_lab.tool(ciot_lab.first_path("cmake")),
+        "c_compiler": ciot_lab.tool(ciot_lab.first_path("gcc", "cc", "clang")),
+        "make": ciot_lab.tool(ciot_lab.first_path("make", "mingw32-make")),
+        "ninja": ciot_lab.tool(ciot_lab.first_path("ninja")),
+    }
+
+
+class BuildTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.source = self.root / "ciot_c"
+        self.write("include/ciot.h", "#define CIOT_VER 1,2,3,4\n")
+        environment = mock.patch.dict(os.environ, {"CIOT_KB_STATE_PATH": str(self.root / "state" / "state.json")})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def write(self, name: str, text: str) -> Path:
+        path = self.source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def repository(self):
+        return {"path": str(self.source), "branch": "develop", "commit": "abc", "dirty": False}
+
+    def build(self, target, tools, project=None, sdkconfig=None, repository=None):
+        project = project or ciot_build.DEFAULT_PROJECTS[target]
+        return ciot_build.build(target, project, sdkconfig, tools, repository or self.repository)
+
+
+class HostBuildTests(BuildTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.tools = host_tools()
+        if not all(self.tools[name]["path"] for name in ("cmake", "c_compiler", "make")):
+            self.skipTest("CMake, Make, or a C compiler is not installed")
+        self.write("CMakeLists.txt", CMAKE)
+        self.write("main.c", MAIN)
+
+    def settings(self, failures="0", extra=""):
+        self.write(str(ciot_build.WIFI_SETTINGS), f'#define FAILURES {failures}\n#define PASSWORD "hunter22"{extra}\n')
+
+    def test_pass_describes_source_program_and_tests(self) -> None:
+        self.settings()
+        manifest = self.build(HOST, self.tools)
+        self.assertEqual((manifest["result"], manifest["reasons"]), ("pass", []))
+        self.assertEqual(manifest["source"]["version"], "1.2.3.4")
+        self.assertEqual(manifest["tests"], {"total": 3, "failed": 0, "ignored": 1})
+        self.assertTrue(manifest["configuration"]["wifi_settings_file"])
+        program = Path(manifest["artifacts"][0]["path"])
+        self.assertEqual(program.stem, "sample")
+        self.assertEqual(manifest["artifacts"][0]["sha256"], ciot_build.sha256(program))
+        self.assertEqual(json.loads(Path(manifest["manifest"]).read_text(encoding="utf-8")), manifest)
+
+    def test_compile_error_fails_without_exposing_local_settings(self) -> None:
+        self.settings(extra=" int x = ;\nint y = PASSWORD")
+        manifest = self.build(HOST, self.tools)
+        self.assertEqual((manifest["result"], manifest["artifacts"]), ("fail", []))
+        log = Path(manifest["log"]).read_text(encoding="utf-8")
+        self.assertIn("wifi_settings.local.h", log)
+        self.assertNotIn("hunter22", log + json.dumps(manifest))
+
+    def test_failing_host_tests_fail_and_keep_the_count(self) -> None:
+        self.settings(failures="2")
+        manifest = self.build(HOST, self.tools)
+        self.assertEqual(manifest["result"], "fail")
+        self.assertIn("host tests", manifest["reasons"][0])
+        self.assertEqual(manifest["tests"]["failed"], 2)
+
+    def test_source_change_during_the_build_fails(self) -> None:
+        self.settings()
+        states = iter([self.repository(), {**self.repository(), "dirty": True}])
+        manifest = self.build(HOST, self.tools, repository=lambda: next(states))
+        self.assertEqual(manifest["result"], "fail")
+        self.assertIn("changed during the build", manifest["reasons"][0])
+
+
+class FirmwareBuildTests(BuildTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.config = self.write("examples/esp32/sdkconfig", 'CONFIG_IDF_TARGET="esp32"\nCONFIG_SOC_X=y\nCONFIG_KEEP=y\n')
+        idf = {"path": str(self.root / "idf"), "version": "5.4.3", "python": "", "activation_script": ""}
+        self.tools = {"esp_idf": [idf]}
+        self.commands = []
+
+    def fake_idf(self, chip, files=("bootloader.bin", "app.bin", "app.elf")):
+        def run(builder, _step, command, cwd=None):
+            self.commands.append((command, dict(builder.environment)))
+            builder.build.mkdir()
+            for name in files:
+                (builder.build / name).write_bytes(name.encode())
+            flasher = {
+                "flash_files": {"0x10000": "app.bin", "0x1000": "bootloader.bin"},
+                "flash_settings": {"flash_size": "4MB"},
+                "extra_esptool_args": {"chip": chip},
+            }
+            (builder.build / "flasher_args.json").write_text(json.dumps(flasher), encoding="utf-8")
+            (builder.build / "project_description.json").write_text('{"app_elf": "app.elf"}', encoding="utf-8")
+            return ""
+
+        return mock.patch.object(ciot_build.Builder, "run", run)
+
+    def test_esp32_lists_images_by_offset_and_drops_msystem(self) -> None:
+        with mock.patch.dict(os.environ, {"MSYSTEM": "MINGW32"}), self.fake_idf("esp32"):
+            manifest = self.build("esp32", self.tools)
+        self.assertEqual(manifest["result"], "pass")
+        self.assertEqual([item.get("offset") for item in manifest["artifacts"]], ["0x1000", "0x10000", None])
+        self.assertFalse(manifest["configuration"]["derived_for_target"])
+        self.assertNotIn("MSYSTEM", self.commands[0][1])
+        self.assertNotIn(str(self.config), " ".join(self.commands[0][0]))
+
+    def test_other_chip_starts_from_the_project_settings_only(self) -> None:
+        with self.fake_idf("esp32s3"):
+            manifest = self.build("esp32s3", self.tools)
+        self.assertEqual(manifest["result"], "pass")
+        self.assertTrue(manifest["configuration"]["derived_for_target"])
+        defaults = Path(manifest["log"]).with_name("sdkconfig.defaults")
+        self.assertEqual(defaults.read_text(encoding="utf-8"), "CONFIG_KEEP=y\n")
+
+    def test_success_without_the_expected_image_is_a_failure(self) -> None:
+        with self.fake_idf("esp32", files=("bootloader.bin",)):
+            missing = self.build("esp32", self.tools)
+        with self.fake_idf("esp32"):
+            wrong_chip = self.build("esp32s3", self.tools)
+        with mock.patch.object(ciot_build.Builder, "run", return_value=""):
+            nothing = self.build("esp32", self.tools)
+        self.assertEqual([item["result"] for item in (missing, wrong_chip, nothing)], ["fail"] * 3)
+        self.assertIn("app.bin", missing["reasons"][0])
+
+    def test_old_output_is_removed_and_configurations_are_separate(self) -> None:
+        self.write("examples/esp32/sdkconfig.eth", 'CONFIG_IDF_TARGET="esp32"\n')
+        with self.fake_idf("esp32"):
+            first = self.build("esp32", self.tools)
+            other = self.build("esp32", self.tools, sdkconfig="examples/esp32/sdkconfig.eth")
+        self.assertNotEqual(first["manifest"], other["manifest"])
+        with mock.patch.object(ciot_build.Builder, "run", side_effect=ciot_build.BuildFailed("no")):
+            self.build("esp32", self.tools)
+        self.assertFalse(Path(first["artifacts"][0]["path"]).exists())
+        self.assertTrue(Path(other["artifacts"][0]["path"]).exists())
+
+    def test_unusable_environment_or_tool_is_blocked(self) -> None:
+        self.tools["esp_idf"][0]["activation_script"] = str(self.root / "missing.sh")
+        self.assertEqual(self.build("esp32", self.tools)["result"], "blocked")
+        self.tools["esp_idf"][0].update(activation_script="", python=str(self.root / "missing"))
+        self.assertEqual(self.build("esp32", self.tools)["result"], "blocked")
+
+    def test_paths_outside_the_checkout_are_refused(self) -> None:
+        (self.root / "elsewhere").mkdir()
+        for project in ("../elsewhere", str(self.root / "elsewhere"), "examples/none"):
+            with self.assertRaises(ValueError):
+                self.build("esp32", self.tools, project=project)
+
+    def test_nrf_uses_the_sdk_and_an_external_output_folder(self) -> None:
+        sdk = self.root / "nordic" / "nRF5_SDK_17"
+        (sdk / ciot_build.SOFTDEVICE).parent.mkdir(parents=True)
+        (sdk / ciot_build.SOFTDEVICE).touch()
+        (self.source / "examples" / "nrf").mkdir()
+        tools = {
+            "make": {"path": "make", "version": "4"},
+            "gnu_arm": {"path": "/arm/bin/arm-none-eabi-gcc", "version": "10.3.1"},
+            "nrf5_sdk_17": {"path": str(sdk), "version": ""},
+        }
+
+        def run(builder, _step, command, cwd=None):
+            self.commands.append((command, cwd))
+            builder.build.mkdir()
+            (builder.build / "pca10040.hex").touch()
+            (builder.build / "pca10040.out").touch()
+
+        with mock.patch.object(ciot_build.Builder, "run", run):
+            manifest = self.build("nrf52-pca10040", tools)
+        command, cwd = self.commands[0]
+        self.assertEqual([item["role"] for item in manifest["artifacts"]], ["softdevice", "flash", "elf"])
+        self.assertIn(f"NRF_PATH={sdk.parent.as_posix()}", command)
+        self.assertTrue(any(item.startswith("OUTPUT_DIRECTORY=") and "builds" in item for item in command))
+        self.assertEqual(cwd, self.source / "examples" / "nrf" / "pca10040" / "armgcc")
+
+
+class BuildCommandTests(unittest.TestCase):
+    def test_missing_toolchain_is_blocked_before_anything_is_written(self) -> None:
+        context_tools = {"esp_idf": []}
+        arguments = ["ciot_lab.py", "build", "--target", "esp32"]
+        with mock.patch.object(ciot_lab, "find_tools", return_value=context_tools), mock.patch.object(
+            ciot_lab, "find_repo", return_value={"path": "somewhere"}
+        ), mock.patch.object(ciot_lab, "build", side_effect=AssertionError), mock.patch.object(
+            sys, "argv", arguments
+        ), mock.patch("builtins.print") as printed:
+            self.assertEqual(ciot_lab.main(), 5)
+        self.assertEqual(json.loads(printed.call_args.args[0])["result"], "blocked")
+
+
+if __name__ == "__main__":
+    unittest.main()

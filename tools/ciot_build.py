@@ -1,0 +1,318 @@
+"""Build ciot_c targets into their own directories and describe the result in a manifest."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import local_state as lab  # noqa: E402
+from ciot_client import redact_text  # noqa: E402
+
+DEFAULT_PROJECTS = {
+    "windows": ".",
+    "linux": ".",
+    "wsl": ".",
+    "esp32": "examples/esp32",
+    "esp32s3": "examples/esp32",
+    "esp8266": "examples/esp8266",
+    "nrf52-pca10040": "examples/nrf",
+}
+WIFI_SETTINGS = Path("examples") / "common" / "wifi_settings.local.h"
+SOFTDEVICE = Path("components") / "softdevice" / "s132" / "hex" / "s132_nrf52_7.2.0_softdevice.hex"
+# Values that belong to the chip of the source configuration, not to the project.
+CHIP_CONFIG = re.compile(r"CONFIG_(IDF_TARGET|IDF_FIRMWARE|SOC_)")
+
+
+class BuildFailed(Exception):
+    """The toolchain ran and the build or its tests failed."""
+
+
+class BuildBlocked(Exception):
+    """The toolchain could not be started, so nothing is known about the source."""
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def artifact(path: Path, role: str, **details: Any) -> dict[str, Any]:
+    if not path.is_file():
+        raise BuildFailed(f"the build reported success but did not produce {path.name}")
+    return {"role": role, "path": str(path), "size": path.stat().st_size, "sha256": sha256(path), **details}
+
+
+def output_name(target: str, project: str, sdkconfig: str | None) -> str:
+    """Name the build directory so that different inputs never share one."""
+    parts = [target]
+    if project != DEFAULT_PROJECTS[target]:
+        parts.append(project)
+    if sdkconfig:
+        parts.append(sdkconfig)
+    return "-".join(re.sub(r"[^a-z0-9]+", "-", part.lower()).strip("-") for part in parts)
+
+
+def inside(root: Path, relative: str, label: str) -> Path:
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.exists():
+        raise ValueError(f"{label} {relative} was not found in {root}")
+    return path
+
+
+def firmware_version(source: Path) -> str:
+    text = (source / "include" / "ciot.h").read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"^#define\s+CIOT_VER\s+([\d,\s]+?)\s*$", text, re.MULTILINE)
+    return ".".join(part.strip() for part in match.group(1).split(",")) if match else ""
+
+
+def local_secrets(source: Path) -> list[str]:
+    """Return the values of the untracked settings: compilers quote source lines in errors."""
+    try:
+        text = (source / WIFI_SETTINGS).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return sorted(set(re.findall(r'"([^"\n]+)"', text)), key=len, reverse=True)
+
+
+class Builder:
+    def __init__(self, target: str, source: Path, project: Path, sdkconfig: Path | None, output: Path, tools: dict[str, Any]):
+        self.target = target
+        self.source = source
+        self.project = project
+        self.sdkconfig = sdkconfig
+        self.output = output
+        self.build = output / "build"
+        self.tools = tools
+        self.log = output / "build.log"
+        self.secrets = local_secrets(source)
+        self.environment = dict(os.environ)
+        self.toolchain: dict[str, Any] = {}
+        self.configuration: dict[str, Any] = {"wifi_settings_file": (source / WIFI_SETTINGS).is_file()}
+        self.tests: dict[str, int] | None = None
+
+    def clean(self, text: str) -> str:
+        for secret in self.secrets:
+            text = text.replace(secret, "<redacted>")
+        return redact_text(text)
+
+    def run(self, step: str, command: list[str], cwd: Path | None = None) -> str:
+        """Run one step, append its redacted output to the log, and return that output."""
+        lines: list[str] = []
+        with self.log.open("a", encoding="utf-8") as log:
+            log.write(self.clean(f"$ {subprocess.list2cmdline(command)}\n"))
+            try:
+                process = subprocess.Popen(
+                    command, cwd=cwd, env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                )
+            except OSError as error:
+                raise BuildBlocked(f"{step} could not start: {error}") from error
+            with process:
+                for line in process.stdout or []:
+                    lines.append(self.clean(line))
+                    log.write(lines[-1])
+        if process.returncode:
+            raise BuildFailed(f"{step} failed with exit code {process.returncode}")
+        return "".join(lines)
+
+    def execute(self) -> list[dict[str, Any]]:
+        if self.target in lab.HOST_TARGETS:
+            return self.host()
+        if self.target == "esp8266":
+            return self.esp8266()
+        return self.nrf() if self.target.startswith("nrf") else self.esp_idf()
+
+    def host(self) -> list[dict[str, Any]]:
+        tools = self.tools
+        self.toolchain = {name: tools[name] for name in ("cmake", "c_compiler", "make", "ninja") if tools[name]["path"]}
+        self.configuration["build_type"] = "Debug"
+        if tools["make"]["path"]:
+            generator, program = "MinGW Makefiles" if self.target == "windows" else "Unix Makefiles", tools["make"]["path"]
+        else:
+            generator, program = "Ninja", tools["ninja"]["path"]
+        cmake = tools["cmake"]["path"]
+        self.run("configure", [
+            cmake, "-S", str(self.project), "-B", str(self.build), "-G", generator, "-DCMAKE_BUILD_TYPE=Debug",
+            f"-DCMAKE_MAKE_PROGRAM={program}", f"-DCMAKE_C_COMPILER={tools['c_compiler']['path']}",
+        ])
+        self.run("build", [cmake, "--build", str(self.build), "--parallel", str(os.cpu_count() or 1)])
+        programs = [artifact(path, "program") for path in sorted(self.build.rglob("*")) if is_program(path)]
+        if not programs:
+            raise BuildFailed("the build reported success but did not produce a program")
+        self.host_tests(Path(cmake).with_name("ctest" + Path(cmake).suffix))
+        return programs
+
+    def host_tests(self, ctest: Path) -> None:
+        whole_project = self.project == self.source
+        command = [str(ctest), "--test-dir", str(self.build), "--verbose", "--timeout", "300"]
+        failure = None
+        try:
+            output = self.run("host tests", [*command, f"--no-tests={'error' if whole_project else 'ignore'}"])
+        except BuildFailed as error:
+            failure, output = error, self.log.read_text(encoding="utf-8")
+        summaries = re.findall(r"(\d+) Tests (\d+) Failures (\d+) Ignored", output)
+        if summaries:
+            total, failed, ignored = (sum(int(row[index]) for row in summaries) for index in range(3))
+            self.tests = {"total": total, "failed": failed, "ignored": ignored}
+        if failure:
+            raise failure
+
+    def load_idf(self, idf: dict[str, Any]) -> None:
+        # With MSYSTEM set, idf.py prints a warning, builds nothing, and still exits with 0.
+        self.environment.pop("MSYSTEM", None)
+        self.environment["IDF_PATH"] = idf["path"]
+        script = idf["activation_script"]
+        if not script:
+            return
+        if script.endswith(".ps1"):
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-e"]
+        else:
+            command = ["bash", script, "-e"]
+        try:
+            result = subprocess.run(
+                command, env=self.environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            )
+        except OSError as error:
+            raise BuildBlocked(f"the ESP-IDF environment could not be loaded: {error}") from error
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines() if re.match(r"[A-Z_]+=", line))
+        if result.returncode or not values.get("PATH"):
+            raise BuildBlocked(f"the ESP-IDF environment could not be loaded from {script}")
+        values.pop("SYSTEM_PATH", None)
+        values["PATH"] = values["PATH"] + os.pathsep + self.environment.get("PATH", "")
+        self.environment.update(values)
+
+    def copy_sdkconfig(self, chip_specific: bool) -> Path:
+        """Copy the configuration, because the build tools rewrite the file they are given."""
+        original = self.sdkconfig or self.project / "sdkconfig"
+        text = original.read_text(encoding="utf-8")
+        self.configuration["sdkconfig"] = original.relative_to(self.source).as_posix()
+        self.configuration["sdkconfig_sha256"] = sha256(original)
+        if not chip_specific:
+            text = "".join(line for line in text.splitlines(keepends=True) if not CHIP_CONFIG.match(line))
+        copy = self.output / ("sdkconfig" if chip_specific else "sdkconfig.defaults")
+        copy.write_text(text, encoding="utf-8")
+        return copy
+
+    def esp_idf(self) -> list[dict[str, Any]]:
+        idf = self.tools["esp_idf"][0]
+        self.toolchain = {"esp_idf": {"path": idf["path"], "version": idf["version"]}}
+        self.load_idf(idf)
+        original = self.sdkconfig or self.project / "sdkconfig"
+        same_chip = f'CONFIG_IDF_TARGET="{self.target}"' in original.read_text(encoding="utf-8").splitlines()
+        self.configuration["derived_for_target"] = not same_chip
+        copy = self.copy_sdkconfig(same_chip)
+        options = [f"-DSDKCONFIG={self.output / 'sdkconfig'}", f"-DIDF_TARGET={self.target}"]
+        if not same_chip:
+            options.append(f"-DSDKCONFIG_DEFAULTS={copy}")
+        self.run("build", [
+            idf["python"] or sys.executable, str(Path(idf["path"]) / "tools" / "idf.py"),
+            "-C", str(self.project), "-B", str(self.build), *options, "build",
+        ])
+        try:
+            flasher = json.loads((self.build / "flasher_args.json").read_text(encoding="utf-8"))
+            description = json.loads((self.build / "project_description.json").read_text(encoding="utf-8"))
+        except OSError as error:
+            raise BuildFailed("the build reported success but did not describe an image") from error
+        chip = flasher["extra_esptool_args"]["chip"]
+        if chip != self.target:
+            raise BuildFailed(f"the build produced an image for {chip}")
+        self.configuration["flash_settings"] = flasher["flash_settings"]
+        images = sorted(flasher["flash_files"].items(), key=lambda item: int(item[0], 16))
+        return [
+            *(artifact(self.build / name, "flash", offset=offset) for offset, name in images),
+            artifact(self.build / description["app_elf"], "elf"),
+        ]
+
+    def esp8266(self) -> list[dict[str, Any]]:
+        sdk = self.tools["esp8266_rtos_sdk"]["path"]
+        self.toolchain = {"esp8266_rtos_sdk": self.tools["esp8266_rtos_sdk"], "gcc": self.tools["xtensa_lx106_gcc"]}
+        self.environment.update(IDF_PATH=sdk, CIOT_PATH=self.source.parent.as_posix())
+        config = self.copy_sdkconfig(True)
+        self.run("build", [
+            self.tools["make"]["path"], f"-j{os.cpu_count() or 1}", f"BUILD_DIR_BASE={self.build.as_posix()}",
+            f"SDKCONFIG={config.as_posix()}", "all",
+        ], cwd=self.project)
+        images = [*sorted(self.build.glob("*.bin")), self.build / "bootloader" / "bootloader.bin"]
+        elves = sorted(self.build.glob("*.elf"))
+        if len(images) < 2 or not elves:
+            raise BuildFailed("the build reported success but did not produce an application image")
+        return [*(artifact(path, "flash") for path in images), *(artifact(path, "elf") for path in elves)]
+
+    def nrf(self) -> list[dict[str, Any]]:
+        sdk = Path(self.tools["nrf5_sdk_17"]["path"])
+        gcc = self.tools["gnu_arm"]
+        self.toolchain = {"gnu_arm": gcc, "nrf5_sdk_17": self.tools["nrf5_sdk_17"]}
+        # Run in the folder instead of using make -C, whose messages end up in the SDK's object list.
+        self.run("build", [
+            self.tools["make"]["path"], f"-j{os.cpu_count() or 1}", f"CIOT_PATH={self.source.parent.as_posix()}",
+            f"NRF_PATH={sdk.parent.as_posix()}", f"GNU_INSTALL_ROOT={Path(gcc['path']).parent.as_posix()}/",
+            f"GNU_VERSION={gcc['version']}", "GNU_PREFIX=arm-none-eabi", f"OUTPUT_DIRECTORY={self.build.as_posix()}",
+        ], cwd=self.project / "pca10040" / "armgcc")
+        return [
+            artifact(sdk / SOFTDEVICE, "softdevice"),
+            artifact(self.build / "pca10040.hex", "flash"),
+            artifact(self.build / "pca10040.out", "elf"),
+        ]
+
+
+def is_program(path: Path) -> bool:
+    if "CMakeFiles" in path.parts or not path.is_file():
+        return False
+    if os.name == "nt":
+        return path.suffix.lower() == ".exe"
+    if not os.access(path, os.X_OK) or ".so" in path.suffixes:
+        return False
+    with path.open("rb") as stream:
+        return stream.read(4) == b"\x7fELF"
+
+
+def build(
+    target: str, project: str, sdkconfig: str | None, tools: dict[str, Any], repository: Callable[[], dict[str, Any]]
+) -> dict[str, Any]:
+    """Build from an empty directory and return the manifest, which is also saved next to the log."""
+    before = repository()
+    source = Path(before["path"])
+    project_path = inside(source, project, "Project")
+    config_path = inside(source, sdkconfig, "Configuration") if sdkconfig else None
+    output = lab.state_path().parent / "builds" / output_name(target, project, sdkconfig)
+    with lab.state_lock(output):
+        if output.exists():
+            shutil.rmtree(output)
+        output.mkdir(parents=True)
+        builder = Builder(target, source, project_path, config_path, output, tools)
+        started = time.time()
+        result, reasons, artifacts = "pass", [], []
+        try:
+            artifacts = builder.execute()
+        except BuildFailed as error:
+            result, reasons = "fail", [str(error)]
+        except BuildBlocked as error:
+            result, reasons = "blocked", [str(error)]
+        if result == "pass" and repository() != before:
+            result, reasons = "fail", ["the ciot_c checkout changed during the build, so the image has no known source"]
+        manifest = {
+            "schema": 1,
+            "result": result,
+            "reasons": [builder.clean(reason) for reason in reasons],
+            "target": target,
+            "project": project,
+            "source": {**before, "version": firmware_version(source)},
+            "configuration": builder.configuration,
+            "toolchain": builder.toolchain,
+            "artifacts": artifacts,
+            "tests": builder.tests,
+            "started_at": int(started),
+            "duration_seconds": round(time.time() - started, 1),
+            "log": str(builder.log),
+            "manifest": str(output / "manifest.json"),
+        }
+        (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest

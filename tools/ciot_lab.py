@@ -19,16 +19,17 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import local_state as lab  # noqa: E402
+from ciot_build import DEFAULT_PROJECTS, WIFI_SETTINGS, build  # noqa: E402
 from ciot_client import redact  # noqa: E402
 
 KB_ROOT = Path(__file__).resolve().parents[1]
 ESP_TARGETS = {"esp32", "esp32s3", "esp8266"}
 NRF_TARGETS = {"nrf52-pca10040", "nrf51", "nrf"}
-BUILD_TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040")
+BUILD_TARGETS = tuple(DEFAULT_PROJECTS)
 PROGRAMMING = {"flash", "erase", "reset", "recover"}
 DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
 VERSION = re.compile(r"\d+\.\d+(?:\.\d+)*[a-z]?")
-WIFI_SETTINGS = Path("examples") / "common" / "wifi_settings.local.h"
+EXIT_CODES = {"pass": 0, "blocked": 5, "fail": 6}
 
 
 def host_target() -> str:
@@ -233,6 +234,7 @@ def build_reasons(target: str, context: Context) -> list[str]:
             context,
             esp8266_rtos_sdk="ESP8266 RTOS SDK (ESP8266_RTOS_SDK_PATH or IDF_PATH)",
             xtensa_lx106_gcc="xtensa-lx106-elf-gcc",
+            make="Make",
         )
     elif target in ESP_TARGETS:
         if not context.tools["esp_idf"]:
@@ -463,12 +465,28 @@ def resources(args: argparse.Namespace) -> int:
     return 0
 
 
+def build_target(args: argparse.Namespace) -> int:
+    context = Context(host_target(), find_tools(), {"ciot_c": find_repo("ciot_c")}, ports=[])
+    if reasons := build_reasons(args.target, context):
+        result = {"result": "blocked", "reasons": reasons, "target": args.target}
+    else:
+        project = args.project or DEFAULT_PROJECTS[args.target]
+        result = build(args.target, project, args.sdkconfig, context.tools, lambda: find_repo("ciot_c"))
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return EXIT_CODES[result["result"]]
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     subcommands = result.add_subparsers(dest="command", required=True)
     report = subcommands.add_parser("resources", help="report what this host can build, reach, and operate")
     report.add_argument("--owner", help="lease owner of the calling session")
     report.set_defaults(handler=resources)
+    builder = subcommands.add_parser("build", help="build one ciot_c target and write an artifact manifest")
+    builder.add_argument("--target", required=True, choices=BUILD_TARGETS)
+    builder.add_argument("--project", help="project folder inside ciot_c; the default is the target's example")
+    builder.add_argument("--sdkconfig", help="ESP configuration file inside ciot_c; the default is the project's sdkconfig")
+    builder.set_defaults(handler=build_target)
     return result
 
 
