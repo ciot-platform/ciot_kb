@@ -513,13 +513,16 @@ class Redactor:
 
     def __init__(self) -> None:
         self._known: set[str] = set()
+        self._after_binary = False
 
     def learn(self, message: Any) -> None:
         for value in _secret_values(message):
-            text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
-            # Shorter values would also remove unrelated text.
-            if len(text) >= 4:
-                self._known.add(text)
+            self.learn_value(value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value))
+
+    def learn_value(self, value: str) -> None:
+        # Shorter values would also remove unrelated text.
+        if len(value) >= 4:
+            self._known.add(value)
 
     def text(self, text: str) -> str:
         for value in sorted(self._known, key=len, reverse=True):
@@ -528,16 +531,15 @@ class Redactor:
 
     def lines(self, data: bytes) -> str:
         output: list[str] = []
-        after_binary = False
         for line in data.decode("utf-8", errors="replace").splitlines(keepends=True):
             binary = BINARY_TEXT.search(line) is not None
             # A newline can be part of the binary data, so the line after it is not trusted either.
-            if binary or after_binary:
+            if binary or self._after_binary:
                 if not output or output[-1] != OMITTED_LINE + "\n":
                     output.append(OMITTED_LINE + "\n")
             else:
                 output.append(self.text(line))
-            after_binary = binary
+            self._after_binary = binary
         return "".join(output)
 
     def message(self, message: Any) -> dict[str, Any]:

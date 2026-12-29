@@ -548,9 +548,9 @@ def active_lease(state: dict[str, Any], device_id: str) -> dict[str, Any] | None
     return lease if lease and lease.get("expires_at", 0) > time.time() else None
 
 
-def print_lease_conflict(device_id: str, lease: dict[str, Any]) -> None:
+def lease_conflict(device_id: str, lease: dict[str, Any]) -> str:
     remaining = int(lease["expires_at"] - time.time())
-    print(f"LEASED: device {device_id} is in use by {lease['owner']} for up to {remaining} s.", file=sys.stderr)
+    return f"LEASED: device {device_id} is in use by {lease['owner']} for up to {remaining} s."
 
 
 def acquire_lease(args: argparse.Namespace) -> int:
@@ -564,7 +564,7 @@ def acquire_lease(args: argparse.Namespace) -> int:
         return 4
     current = active_lease(state, args.id)
     if current and current["owner"] != owner:
-        print_lease_conflict(args.id, current)
+        print(lease_conflict(args.id, current), file=sys.stderr)
         return 7
     previous = state["leases"].get(args.id, {}).get("owner")
     now = int(time.time())
@@ -582,7 +582,7 @@ def release_lease(args: argparse.Namespace) -> int:
     require_device(state, args.id)
     current = active_lease(state, args.id)
     if current and current["owner"] != args.owner:
-        print_lease_conflict(args.id, current)
+        print(lease_conflict(args.id, current), file=sys.stderr)
         return 7
     released = state["leases"].pop(args.id, None) is not None
     save_state(path, state)
@@ -661,47 +661,46 @@ def bind_device(args: argparse.Namespace) -> int:
     return 0
 
 
+def device_refusal(
+    state: dict[str, Any], device_id: str, operation: str, owner: str | None, port: str | None, pins: list[int]
+) -> tuple[int, str] | None:
+    """Return the exit code and reason that keep this session from the operation, or None."""
+    device = state["devices"].get(validate_name(device_id, "device id"))
+    if device is None:
+        return 2, f"Unknown device id: {device_id}"
+    if reason := usage_block(device_id, device) or operation_block(device_id, device, operation, pins):
+        return 4, f"BLOCKED: {reason}."
+    lease = active_lease(state, device_id)
+    if lease and lease["owner"] != owner:
+        return 7, lease_conflict(device_id, lease)
+    if not port:
+        return None
+    matches = [item for item in discover_ports() if port_matches_path(item, port)]
+    if not matches:
+        return 2, f"BLOCKED: selected port {port} is unavailable; no fallback is allowed."
+    if not port_usb_identity(matches[0]):
+        return 4, f"BLOCKED: port {port} has no stable USB instance identity; bind-device is required."
+    if protected := protected_port_owner(state, matches[0]):
+        reason = protected[1].get("protection_reason", "") or "protected by user"
+        return 4, f"BLOCKED: port {port} belongs to protected device {protected[0]} ({reason})."
+    if not device.get("usb_instance_ids"):
+        return 4, f"BLOCKED: device {device_id} is not bound to a USB instance; run bind-device first."
+    if not device_port_matches(device, matches[0]):
+        return 4, f"BLOCKED: port {port} does not match the bound identity for {device_id}."
+    return None
+
+
 def check_device(args: argparse.Namespace) -> int:
     state = load_state(state_path())
-    device_id = validate_name(args.id, "device id")
-    device = state["devices"].get(device_id)
-    if device is None:
-        print(f"Unknown device id: {device_id}", file=sys.stderr)
-        return 2
-    reason = usage_block(device_id, device) or operation_block(device_id, device, args.operation, args.pin)
-    if reason:
-        print(f"BLOCKED: {reason}.", file=sys.stderr)
-        return 4
-    lease = active_lease(state, device_id)
-    if lease and lease["owner"] != args.owner:
-        print_lease_conflict(device_id, lease)
-        return 7
-    if args.port:
-        matches = [port for port in discover_ports() if port_matches_path(port, args.port)]
-        if not matches:
-            print(f"BLOCKED: selected port {args.port} is unavailable; no fallback is allowed.", file=sys.stderr)
-            return 2
-        if not port_usb_identity(matches[0]):
-            print(f"BLOCKED: port {args.port} has no stable USB instance identity; bind-device is required.", file=sys.stderr)
-            return 4
-        owner = protected_port_owner(state, matches[0])
-        if owner is not None:
-            owner_id, owner_device = owner
-            reason = owner_device.get("protection_reason", "") or "protected by user"
-            print(f"BLOCKED: port {args.port} belongs to protected device {owner_id} ({reason}).", file=sys.stderr)
-            return 4
-        if not device_port_matches(device, matches[0]):
-            if not device.get("usb_instance_ids"):
-                print(f"BLOCKED: device {device_id} is not bound to a USB instance; run bind-device first.", file=sys.stderr)
-            else:
-                print(f"BLOCKED: port {args.port} does not match the bound identity for {device_id}.", file=sys.stderr)
-            return 4
+    if refusal := device_refusal(state, args.id, args.operation, args.owner, args.port, args.pin):
+        print(refusal[1], file=sys.stderr)
+        return refusal[0]
     print(json.dumps({
         "allowed": True,
-        "device": device_id,
+        "device": args.id,
         "operation": args.operation,
         "port_verified": bool(args.port),
-        "recovery": device.get("recovery", ""),
+        "recovery": state["devices"][args.id].get("recovery", ""),
     }, sort_keys=True))
     return 0
 
