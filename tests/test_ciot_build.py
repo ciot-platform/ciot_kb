@@ -149,6 +149,18 @@ class FirmwareBuildTests(BuildTestCase):
         defaults = Path(manifest["log"]).with_name("sdkconfig.defaults")
         self.assertEqual(defaults.read_text(encoding="utf-8"), "CONFIG_KEEP=y\n")
 
+    def test_project_defaults_win_over_a_generated_sdkconfig(self) -> None:
+        self.write("examples/testbench/esp32/sdkconfig.defaults", "CONFIG_KEEP=y\n")
+        self.write("examples/testbench/esp32/sdkconfig", 'CONFIG_IDF_TARGET="esp32s3"\nCONFIG_STALE=y\n')
+        with self.fake_idf("esp32"):
+            manifest = self.build("esp32", self.tools, project="examples/testbench/esp32")
+        self.assertEqual(manifest["result"], "pass")
+        self.assertEqual(manifest["configuration"]["sdkconfig"], "examples/testbench/esp32/sdkconfig.defaults")
+        self.assertFalse(manifest["configuration"]["derived_for_target"])
+        defaults = Path(manifest["log"]).with_name("sdkconfig.defaults")
+        self.assertEqual(defaults.read_text(encoding="utf-8"), "CONFIG_KEEP=y\n")
+        self.assertIn(f"-DSDKCONFIG_DEFAULTS={defaults}", self.commands[0][0])
+
     def test_success_without_the_expected_image_is_a_failure(self) -> None:
         with self.fake_idf("esp32", files=("bootloader.bin",)):
             missing = self.build("esp32", self.tools)
