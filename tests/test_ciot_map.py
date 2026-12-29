@@ -1,6 +1,6 @@
 import unittest
 
-from tools.ciot_map import frame, redact
+from tools.ciot_client import frame, redact
 
 
 class CiotMapTests(unittest.TestCase):
