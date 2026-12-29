@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "sys-restart",
+  "suite": "sys",
+  "covers": "A restart request restarts the board, and the same firmware answers again after it.",
+  "targets": ["esp32", "esp32s3", "nrf52-pca10040"],
+  "timeout_seconds": 1800,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "restart"},
+    {"do": "check_build", "within": 10},
+    {"do": "read", "iface": "SYS", "data": "status", "expect": {"status.reset_count": {"min": 1}}}
+  ]
+}

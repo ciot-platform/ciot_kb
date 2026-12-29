@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "core-busy-wifi",
+  "suite": "core",
+  "covers": "HTTP requests that reach a board together over Wi-Fi are all answered: with the right data, or with 503 and Retry-After when the Core is busy.",
+  "targets": ["esp32", "esp32s3"],
+  "transport": "uart",
+  "timeout_seconds": 1800,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "send", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}},
+    {"do": "read", "iface": "WIFI", "data": "status", "within": 30, "expect": {"status.tcp.state": "TCP_STATE_CONNECTED"}},
+    {"do": "send", "iface": "HTTP_SERVER", "data": {"config": {"address": "0.0.0.0", "route": "/v1/device", "port": 8080}}},
+    {"do": "read", "iface": "HTTP_SERVER", "data": "status", "within": 5, "expect": {"status.state": "HTTP_SERVER_STATE_STARTED"}},
+    {"do": "burst", "iface": "SYS", "data": "info", "count": 5, "min_ok": 1, "over": "WIFI", "port": 8080, "note": "ESP-IDF accepts 7 connections by default."},
+    {"do": "read", "iface": "SYS", "data": "info", "note": "The Core is free again."}
+  ]
+}

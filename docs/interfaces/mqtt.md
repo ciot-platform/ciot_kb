@@ -25,3 +25,5 @@ The MQTT client interface connects to a broker, publishes messages, subscribes t
 ## Support boundary
 
 The nRF52 PCA10040 reference config disables the MQTT client. Windows/Linux and ESP32 depend on the enabled backend and current feature configuration.
+
+The publish request of the API is rejected by the common base on every target. CIOT requests that arrive over MQTT are answered. On Windows, the Mongoose backend does not connect again by itself after the broker was gone.

@@ -85,8 +85,29 @@ Every step has `do`, and can have `note` and `on` (`board` or `host`) to limit i
 
 Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `${pin2}`, ... (declared safe pins), `${wifi.ssid}`, `${wifi.password}`, `${inputs.<name>}`, and `${<fixture>.url}`, `.host`, `.port`, `.app_url`.
 
+## Suites
+
+| Suite | Scenario | Targets | Last result |
+|---|---|---|---|
+| `core` | `core-read` | all with a testbench | Windows: `pass` |
+| `core` | `core-busy-host` | Windows, Linux, WSL | Windows: `fail` in 3 of 3 runs. 4 or 5 of 32 requests got no answer. |
+| `core` | `core-busy-wifi` | ESP32, ESP32-S3 | not run |
+| `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | not run |
+| `uart` | `uart-link` | ESP32, ESP32-S3, nRF52 | not run |
+| `gpio` | `gpio-output` | see `scenario list` | Windows: `pass`, `simulated` |
+| `http` | `http-client` | see `scenario list` | Windows: `pass`, `observed` |
+| `mqtt` | `mqtt-publish` | see `scenario list` | Windows: `pass`, `observed` |
+| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `pass`, `observed` |
+| `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows: `fail`. Still disconnected 45 s after the broker was back. |
+| `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
+| `ota` | `ota-esp32` | ESP32, ESP32-S3 | not run |
+
+The Windows results are from the testbench build `ceb4f29a-c65b8116`, which is not on the `develop` branch of `ciot_c` yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
+
+Update a row, and the [capability matrix](../capabilities.md) when it is affected, after a run on a new target or with a different result.
+
 ## Limits
 
-- Only the testbench firmware of `ciot_c` can be deployed.
+- Only the testbench firmware of `ciot_c` can be deployed. A commit that does not contain it cannot be validated by a scenario.
 - There is no nRF52 DFU scenario: nothing here delivers the update package. Use the [DFU workflow](nrf52-dfu.md).
 - ESP8266 has no testbench, so every scenario is `not_applicable` or `blocked` there.

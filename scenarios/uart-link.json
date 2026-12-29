@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "name": "uart-link",
+  "suite": "uart",
+  "covers": "The UART link to a board carries CIOT frames in both directions without line errors, and reports its own state.",
+  "targets": ["esp32", "esp32s3", "nrf52-pca10040"],
+  "transport": "uart",
+  "timeout_seconds": 1800,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "read", "iface": "UART", "data": "config", "expect": {"config.num": 0}},
+    {"do": "read", "iface": "SYS", "data": "info"},
+    {"do": "read", "iface": "CIOT", "data": "info"},
+    {"do": "read", "iface": "UART", "data": "status", "expect": {"status.state": "UART_STATE_STARTED", "status.error": "UART_ERROR_NONE"}}
+  ]
+}

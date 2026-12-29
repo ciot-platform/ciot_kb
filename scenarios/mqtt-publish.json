@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "mqtt-publish",
+  "suite": "mqtt",
+  "covers": "The MQTT client connects and subscribes, answers a CIOT request that arrives on its topic, and publishes the answer once.",
+  "targets": ["windows", "linux", "wsl", "esp32", "esp32s3"],
+  "timeout_seconds": 1800,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "send", "on": "board", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}},
+    {"do": "read", "on": "board", "iface": "WIFI", "data": "status", "within": 30, "expect": {"status.tcp.state": "TCP_STATE_CONNECTED"}},
+    {"do": "fixture_start", "id": "broker", "kind": "mqtt"},
+    {"do": "send", "iface": "MQTT_CLIENT", "data": {"config": {"client_id": "tb-${run}", "url": "${broker.url}", "topics": {"pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}}}},
+    {"do": "read", "iface": "MQTT_CLIENT", "data": "status", "within": 15, "expect": {"status.state": "MQTT_CLIENT_STATE_CONNECTED"}},
+    {"do": "fixture_events", "id": "broker", "event": "subscribe", "where": {"topic": "ciot/${run}/sub"}, "min": 1, "within": 5},
+    {"do": "read", "iface": "SYS", "data": "info", "via": {"fixture": "broker", "pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}, "expect": {"info.hw_name": {"match": "^tb-"}}},
+    {"do": "fixture_events", "id": "broker", "event": "publish", "where": {"topic": "ciot/${run}/pub"}, "min": 1, "max": 1, "within": 5}
+  ]
+}

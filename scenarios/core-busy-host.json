@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "name": "core-busy-host",
+  "suite": "core",
+  "covers": "HTTP requests that arrive together are all answered: with the right data, or with 503 and Retry-After when the Core is busy.",
+  "targets": ["windows", "linux", "wsl"],
+  "timeout_seconds": 900,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "burst", "iface": "SYS", "data": "info", "count": 32, "min_ok": 1, "min_busy": 1},
+    {"do": "read", "iface": "SYS", "data": "info", "note": "The Core is free again."}
+  ]
+}

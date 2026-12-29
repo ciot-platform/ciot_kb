@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "ota-esp32",
+  "suite": "ota",
+  "covers": "An update over the air downloads a new image over HTTP, restarts the board, and leaves the new build running.",
+  "targets": ["esp32", "esp32s3"],
+  "transport": "uart",
+  "timeout_seconds": 3000,
+  "known_issues": [
+    {"issue": "ciot-platform/ciot_c#118", "targets": ["esp32", "esp32s3"], "effect": "The check for the same version runs only once per boot and its error code is overwritten."}
+  ],
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "build", "fresh": true, "note": "A second build has another build ID, so the update can be told from the first image."},
+    {"do": "fixture_start", "id": "images", "kind": "http", "serve": "app"},
+    {"do": "send", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}},
+    {"do": "read", "iface": "WIFI", "data": "status", "within": 30, "expect": {"status.tcp.state": "TCP_STATE_CONNECTED"}},
+    {"do": "send", "iface": "OTA", "seconds": 15, "data": {"config": {"url": "${images.app_url}", "force": true, "restart": true, "type": "OTA_TYPE_DEFAULT"}}},
+    {"do": "fixture_events", "id": "images", "event": "request", "where": {"method": "GET"}, "min": 1, "within": 30},
+    {"do": "check_build", "within": 180}
+  ]
+}

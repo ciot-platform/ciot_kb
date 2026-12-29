@@ -9,11 +9,22 @@ Status is target-specific and must be updated when source support or bench valid
 | Embedded build | n/a | n/a | `supported` | `supported` | `supported` |
 | Program/flash | n/a | n/a | `supported` | `supported` | `supported` |
 | Runtime monitor | `partial` | `partial` | `supported` | `supported` | `partial` |
-| UART interaction | `partial` | `partial` | `supported` | `supported` | `supported` |
+| UART interaction | `partial` | `not_supported` | `supported` | `not_supported` | `partial` |
+| GPIO control | `partial` | `partial` | `partial` | `partial` | `not_supported` |
 | HTTP interaction | `supported` | `supported` | `supported` | `supported` | `not_supported` |
-| MQTT interaction | `supported` | `supported` | `supported` | `supported` | `not_supported` |
-| OTA interface | `not_supported` | `not_supported` | `supported` | `supported` | `not_supported` |
+| MQTT interaction | `partial` | `partial` | `partial` | `partial` | `not_supported` |
+| OTA interface | `not_supported` | `not_supported` | `supported` | `partial` | `not_supported` |
 | DFU | n/a | n/a | n/a | n/a | `partial` |
+
+## Notes on `partial` and `not_supported`
+
+- UART: the [Linux](https://github.com/ciot-platform/ciot_c/blob/develop/src/linux/ciot_uart.c) and [ESP8266](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp8266/ciot_uart.c) drivers are stubs. The nRF52 example selects a UART number that the [nRF52 driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_uart.c) rejects.
+- GPIO: Windows and Linux keep pin states in memory only, and so does the [nRF52 driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_gpio.c), although real pins exist there. No platform can stop the interface. The ESP drivers have not been validated on a board.
+- MQTT: CIOT requests over MQTT work, but the publish request of the API is rejected on every target by [`ciot_mqtt_client_base.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/common/ciot_mqtt_client_base.c). On Windows, the client does not connect again by itself.
+- ESP8266 OTA: an update can start, but stop and rollback are [not implemented](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp8266/ciot_ota.c).
+- DFU: no end-to-end update has been validated.
+
+The [suite table](workflows/scenarios.md#suites) shows what has been run, on which target, and with which result. An embedded `supported` that it does not list as run comes from the sources and earlier bench use, not from a scenario.
 
 ## Source evidence
 
