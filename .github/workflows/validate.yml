@@ -16,5 +16,15 @@ jobs:
         run: python -m pip install -r requirements-tools.txt
       - name: Validate KB
         run: python tools/validate_kb.py
-      - name: Test local-state policy
+      # After the validation, which checks every Markdown file under the repository.
+      - name: Get the generated Python protobufs
+        uses: actions/checkout@v4
+        with:
+          repository: ciot-platform/ciot_c
+          ref: develop
+          path: .deps/ciot_c
+          sparse-checkout: scripts/ciot
+      - name: Test tools
+        env:
+          CIOT_PYTHON_PROTOS_ROOT: .deps/ciot_c/scripts
         run: python -m unittest discover -s tests -p 'test_*.py'

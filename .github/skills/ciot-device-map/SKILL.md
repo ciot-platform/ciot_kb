@@ -16,7 +16,7 @@ The probe starts at interface `0` and requests CIOT Core info. The position of e
 
 1. Run `ciot-environment-check` for the selected host and transport.
 2. Resolve the confirmed serial profile from local state. Never infer, enumerate-and-pick, or fall back to another port.
-3. Provide the root containing generated Python modules for `ciot/proto/v2`.
+3. Provide the root containing generated Python modules for `ciot/proto/v2`, normally `scripts` in a `ciot_c` checkout.
 4. Close monitors and firmware tools that already own the selected transport.
 5. Confirm framing from the target: this MVP mapper uses CIOT-S framing (`{`, uint16 little-endian payload size, protobuf payload, `}`).
 6. Keep this workflow read-only. Do not send interface config payloads, stop/restart commands, OTA, DFU, or save/delete config requests.
@@ -38,8 +38,9 @@ The probe starts at interface `0` and requests CIOT Core info. The position of e
 
 - `supported`: a read operation returned `ERR_OK` with a decodable response.
 - `rejected`: the interface answered with a CIOT error such as `ERR_NOT_FOUND`, `ERR_NOT_SUPPORTED`, or `ERR_INVALID_TYPE`; preserve the exact error.
-- `timeout`: no correlated framed response arrived before the deadline.
-- `decode error`: bytes arrived but could not be decoded as a CIOT protobuf response.
+- `timeout`: no response with the request ID and interface arrived before the deadline.
+- `transport`: the port failed while the map was running; the message follows the prefix.
+- `decode`: framed data arrived but no valid CIOT response did.
 - `UNDEFINED`: a valid list slot with no concrete interface; do not compact IDs or shift later interfaces.
 - Interfaces such as raw sockets may return generic common data because they have no interface-specific protobuf status/config. Record that limitation rather than inventing a schema.
 
@@ -56,3 +57,4 @@ The probe starts at interface `0` and requests CIOT Core info. The position of e
 - [UART interface](../../../docs/interfaces/uart.md)
 - [Serial-port policy](../../../docs/workflows/serial-port.md)
 - [Local mapper](../../../tools/ciot_map.py)
+- [Host client](../../../docs/workflows/host-client.md)
