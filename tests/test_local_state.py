@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -458,17 +459,33 @@ class LocalStateTests(unittest.TestCase):
         self.assertEqual(other_board["autonomy"]["operations"], [])
         self.assertEqual(other_board["safe_gpio_pins"], [])
 
-    def test_esp_probe_refuses_a_protected_port(self) -> None:
+    def test_esp_probe_applies_the_checks_of_the_registered_board(self) -> None:
         from tools import local_state
 
         port = {"port": "TEST-PORT", "usb_instance_id": "usb-a"}
-        state = {"devices": {"gateway": {"protected": True, "usb_instance_ids": ["usb-a"]}}}
-        arguments = mock.Mock(allow_reset=True, port="TEST-PORT", baud=115200)
-        with mock.patch.object(local_state, "discover_ports", return_value=[port]), mock.patch.object(
-            local_state, "load_state", return_value=state
-        ), mock.patch.object(local_state, "run_command") as run, mock.patch("sys.stderr"):
-            self.assertEqual(local_state.probe_esp(arguments), 4)
-        run.assert_not_called()
+        ready = {"enabled": True, "usb_instance_ids": ["usb-a"], "autonomy": {"operations": ["reset"]}}
+        lease = {"owner": "other", "expires_at": time.time() + 60}
+        cases = (
+            ("protected", {**ready, "protected": True}, {}, 4),
+            ("disabled", {**ready, "enabled": False}, {}, 4),
+            ("no reset grant", {**ready, "autonomy": {}}, {}, 4),
+            ("leased by another session", ready, {"gateway": lease}, 7),
+            ("allowed", ready, {"gateway": {**lease, "owner": "me"}}, 0),
+            ("unregistered", {**ready, "enabled": False, "usb_instance_ids": ["usb-b"]}, {}, 0),
+        )
+        arguments = mock.Mock(allow_reset=True, port="TEST-PORT", baud=115200, owner="me")
+        probed = mock.Mock(returncode=0, stdout="Chip is ESP32-D0WD\n", stderr="")
+        for name, device, leases, expected in cases:
+            state = {"devices": {"gateway": device}, "leases": leases}
+            with self.subTest(name), mock.patch.object(
+                local_state, "discover_ports", return_value=[port]
+            ), mock.patch.object(local_state, "load_state", return_value=state), mock.patch.object(
+                local_state, "find_esptool", return_value=["esptool"]
+            ), mock.patch.object(local_state, "run_command", return_value=probed) as run, mock.patch(
+                "sys.stderr"
+            ), mock.patch("sys.stdout"):
+                self.assertEqual(local_state.probe_esp(arguments), expected)
+                self.assertEqual(run.called, expected == 0)
 
     def test_protected_device_is_blocked_for_ai(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
