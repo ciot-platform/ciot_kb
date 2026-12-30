@@ -116,7 +116,7 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 | `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
 | `ota` | `ota-esp32` | ESP32, ESP32-S3 | ESP32: `pass` |
 
-The results are from commits `fafa24e` (0.30.0.2) and `b852111` (0.30.0.3) of `ciot_c`, which are not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and the ESP32-S3 results are from a board with only the native USB port connected, over HTTP. On that board, `uart-link`, `core-busy-wifi`, and `ota-esp32` cannot run, because they need UART 0. No instrument measured the pins. No Linux host has been used yet.
+The results are from commits `fafa24e` (0.30.0.2) and `b852111` (0.30.0.3) of `ciot_c`, both on the `develop` branch and included in `v0.30.0.3-alpha`. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and the ESP32-S3 results are from a board with only the native USB port connected, over HTTP. On that board, `uart-link`, `core-busy-wifi`, and `ota-esp32` cannot run, because they need UART 0. No instrument measured the pins. No Linux host has been used yet.
 
 Two of the ESP32 failures of `mqtt-reconfigure` are not explained: the fixture received the packets of the board seconds late, or not at all. The same is true for the one burst that timed out.
 
