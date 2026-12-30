@@ -25,7 +25,6 @@ from typing import Any, Callable, Iterator
 # is told apart from a frame as soon as the two bytes after it arrive.
 MAX_PAYLOAD = 2048
 IDLE_SECONDS = 0.1
-MAX_EVENTS = 256
 MAX_LOG_BYTES = 256 * 1024
 READ_ATTEMPTS = 3
 
@@ -607,14 +606,17 @@ class Response:
 
 
 class CiotClient:
-    """Send requests and match their responses. Other messages are kept in `events`."""
+    """Send requests and match their responses.
+
+    Other messages are kept in `events`, without a limit: a caller that runs for long must take them out.
+    """
 
     def __init__(self, transport: Transport, protocol: SimpleNamespace, timeout: float = 3.0) -> None:
         self.transport = transport
         self.protocol = protocol
         self.timeout = timeout
         self.redactor = Redactor()
-        self.events: deque[Any] = deque(maxlen=MAX_EVENTS)
+        self.events: deque[Any] = deque()
         self._log = b""
         # A random start keeps late responses to an earlier session from matching.
         self._next_id = secrets.randbelow(2**31) + 1

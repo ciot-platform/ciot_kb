@@ -72,6 +72,14 @@ class RecorderTests(RunCase):
         self.assertNotIn("hunter22", log + json.dumps(recorder.faults))
         self.assertTrue(log.endswith(ciot_run.INCOMPLETE_LINE))
 
+    def test_long_line_is_inspected_but_not_written(self) -> None:
+        text = b"x" * (ciot_run.MAX_LINE_BYTES - 2) + b"hunter22"
+        recorder, log = self.record(text, b"Guru Meditation Error", b" end\nnext\n", known="hunter22")
+        self.assertEqual(log, ciot_run.LONG_LINE + "next\n")
+        self.assertEqual([fault["kind"] for fault in recorder.faults], ["panic"])
+        self.assertNotIn("hu", json.dumps(recorder.faults))
+        self.assertEqual(recorder.lines, 2)
+
     def test_log_is_limited_but_still_inspected(self) -> None:
         with mock.patch.object(ciot_run, "MAX_LOG_BYTES", 100):
             recorder, log = self.record(b"text\n" * 100 + PANIC)
@@ -120,6 +128,21 @@ class ProgramTests(RunCase):
         self.assertEqual(result["result"], "pass")
         self.assertTrue(result["stopped_after_timeout"])
 
+    def test_children_do_not_outlive_the_run(self) -> None:
+        child = "import time; print('child ready', flush=True); time.sleep(60)"
+        for ending in ("time.sleep(60)", "raise SystemExit(0)"):
+            with self.subTest(ending=ending):
+                started = time.monotonic()
+                result = self.run_script(
+                    "import subprocess, sys, time\n"
+                    f"subprocess.Popen([sys.executable, '-u', '-c', {child!r}])\ntime.sleep(2)\n{ending}",
+                    seconds=4,
+                    expected=("child ready",),
+                )
+                # The output pipe only closes when the child is gone too.
+                self.assertLess(time.monotonic() - started, 30)
+                self.assertEqual(result["result"], "pass")
+
     def test_exit_code_and_missing_output_fail(self) -> None:
         result = self.run_script("raise SystemExit(3)", expected=("never",))
         self.assertEqual(result["result"], "fail")
@@ -133,6 +156,8 @@ class ProgramTests(RunCase):
         with mock.patch.object(ciot_run.subprocess, "Popen") as start:
             result = ciot_run.run_program("windows", "demo", self.manifest, 1, [], [])
             self.assertEqual(result["result"], "blocked")
+            self.assertIn("is not the file described", result["reasons"][0])
+            self.assert_bundle(result)
             self.assertEqual(ciot_run.run_program("linux", "demo", self.manifest, 1, [], [])["result"], "blocked")
         start.assert_not_called()
 
@@ -214,6 +239,8 @@ class MonitorTests(RunCase):
         result = self.monitor([BOOT] * 3)
         self.assertEqual(result["result"], "fail")
         self.assertIn("boot loop: 3 starts", result["reasons"][0])
+        self.assertEqual([fault["kind"] for fault in result["faults"]], ["boot"] * 3)
+        self.assertIn("POWERON_RESET", result["faults"][0]["excerpt"][0])
 
     def test_lost_connection_keeps_a_fault_that_was_seen(self) -> None:
         self.assertEqual(self.monitor([b"text\n", TransportError("gone")])["result"], "blocked")
@@ -226,7 +253,8 @@ class MonitorTests(RunCase):
 
     def test_refused_device_is_not_opened(self) -> None:
         result = self.monitor([PANIC], refusal=(4, "BLOCKED: protected."))
-        self.assertEqual(result, {"result": "blocked", "reasons": ["BLOCKED: protected."]})
+        self.assertEqual((result["result"], result["reasons"]), ("blocked", ["BLOCKED: protected."]))
+        self.assert_bundle(result)
         self.assertFalse(self.opened)
 
 
