@@ -12,6 +12,7 @@
 - [Linux and WSL](platforms/linux-wsl.md)
 - [ESP32](platforms/esp32.md)
 - [nRF52 PCA10040](platforms/nrf52-pca10040.md)
+- [Firmware build](workflows/firmware-build.md)
 
 ## CIOT architecture
 

@@ -1,23 +1,20 @@
 ---
 name: ciot-firmware-build
-description: "Build CIOT C firmware or examples on Windows, Linux, WSL, ESP32, or nRF52 PCA10040. Use for compile, configure, clean, or target build requests."
-argument-hint: "target=esp32|windows|linux|wsl|nrf52-pca10040 [target-name]"
+description: "Build CIOT C firmware or examples on Windows, Linux, WSL, ESP32, ESP32-S3, ESP8266, or nRF52 PCA10040. Use for compile, configure, clean, or target build requests."
+argument-hint: "target=windows|linux|wsl|esp32|esp32s3|esp8266|nrf52-pca10040 [project]"
 ---
 
 # CIOT Firmware Build
 
 ## Procedure
 
-1. Run `ciot-environment-check` for the selected target.
-2. Inspect the canonical build entry point before constructing commands:
-   - desktop: root `CMakeLists.txt` and `common/Common.cmake`;
-   - ESP32: `examples/esp32/CMakeLists.txt` and the ESP-IDF task configuration;
-   - nRF52: `examples/nrf/pca10040/armgcc/Makefile` and `common/common.mk`.
-3. Prefer the existing VS Code build task when it exactly matches the requested target.
-4. Use an out-of-tree build directory and preserve the project's configured target.
-5. Run the build and capture warnings/errors with target, command, and output directory.
-6. On failure, inspect the configured compiler/SDK path and the reported source location. Do not silently switch host, generator, SDK, or target.
-7. Report artifacts by type and path without copying them into this repository.
+1. Run `tools/ciot_lab.py build --target <target>`, adding `--project` or `--sdkconfig` only when the request names another project or configuration.
+2. On `blocked`, report the listed reasons. Do not install tools or switch target, SDK, or host.
+3. On `fail`, read the log named in the output, starting from the first error, and report the source location.
+4. On `pass`, report the commit, the dirty state, the test totals, and the artifact paths. Use the manifest as the input for programming.
+5. Do not copy artifacts into this repository, and do not publish an image whose manifest shows `wifi_settings_file: true`.
+
+Use an existing VS Code build task only when the user asks for it: it writes to the checkout and has no manifest.
 
 ## Safety
 
@@ -25,6 +22,7 @@ A build may regenerate protocol code only when explicitly requested and the cano
 
 ## References
 
+- [Firmware build](../../../docs/workflows/firmware-build.md)
 - [Windows](../../../docs/platforms/windows.md)
 - [Linux and WSL](../../../docs/platforms/linux-wsl.md)
 - [ESP32](../../../docs/platforms/esp32.md)
