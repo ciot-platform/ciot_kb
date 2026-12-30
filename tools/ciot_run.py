@@ -262,13 +262,18 @@ class HostProgram:
         )
         self._kill_all = contain(self.process)
         self._recorder = run.recorder
+        self._lock = threading.Lock()
+        self._stopped = False
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
 
     def _read(self) -> None:
         assert self.process.stdout is not None
         while data := self.process.stdout.read1(65536):  # type: ignore[attr-defined]
-            self._recorder.feed(data)
+            with self._lock:
+                if self._stopped:
+                    return
+                self._recorder.feed(data)
 
     def stop(self) -> None:
         """End the program and its children, and wait until all of their output is recorded."""
@@ -287,7 +292,10 @@ class HostProgram:
                 pass
         self._kill_all()
         self.process.wait()
-        self._reader.join()
+        # On Linux, a child that made its own session escapes and can keep the pipe open.
+        self._reader.join(timeout=10)
+        with self._lock:
+            self._stopped = True
 
 
 def run_program(
