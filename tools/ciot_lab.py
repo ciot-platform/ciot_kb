@@ -699,7 +699,7 @@ def fault(value: str) -> tuple[str, Any]:
         "status": (int, 200, 599),
         "count": (int, 1, 1000000),
     }
-    if name in ("drop", "truncate", "mute") and not setting:
+    if name in ("drop", "truncate", "mute", "hold") and not setting:
         return name, True
     if name not in limits:
         raise argparse.ArgumentTypeError(f"unknown fault: {value}")
@@ -849,7 +849,7 @@ def add_fixture_commands(group: argparse.ArgumentParser) -> None:
         type=fault,
         action="append",
         default=[],
-        help="http: delay=SECONDS, status=CODE, truncate, drop, count=REQUESTS; mqtt: mute; repeatable",
+        help="http: delay=SECONDS, status=CODE, truncate, drop, count=REQUESTS; mqtt: mute, hold; repeatable",
     )
     faults.add_argument("--clear-faults", action="store_true")
     network = setter.add_mutually_exclusive_group()

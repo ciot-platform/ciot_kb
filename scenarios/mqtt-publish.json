@@ -15,6 +15,7 @@
     {"do": "read", "iface": "MQTT_CLIENT", "data": "status", "within": 15, "expect": {"status.state": "MQTT_CLIENT_STATE_CONNECTED"}},
     {"do": "fixture_events", "id": "broker", "event": "subscribe", "where": {"topic": "ciot/${run}/sub"}, "min": 1, "within": 5},
     {"do": "read", "iface": "SYS", "data": "info", "via": {"fixture": "broker", "pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}, "expect": {"info.hw_name": {"match": "^tb-"}}},
-    {"do": "fixture_events", "id": "broker", "event": "publish", "where": {"topic": "ciot/${run}/pub"}, "min": 1, "max": 1, "within": 5}
+    {"do": "fixture_events", "id": "broker", "event": "publish", "where": {"topic": "ciot/${run}/pub"}, "min": 1, "within": 5},
+    {"do": "fixture_events", "id": "broker", "event": "publish", "where": {"topic": "ciot/${run}/pub"}, "max": 1, "within": 5, "note": "Without min, the whole time is observed."}
   ]
 }

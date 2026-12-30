@@ -100,12 +100,12 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 | `gpio` | `gpio-output` | see `scenario list` | Windows: `pass`, `simulated` |
 | `http` | `http-client` | see `scenario list` | Windows: `pass`, `observed` |
 | `mqtt` | `mqtt-publish` | see `scenario list` | Windows: `pass`, `observed` |
-| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `pass`, `observed` |
+| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166) |
 | `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155) |
 | `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
 | `ota` | `ota-esp32` | ESP32, ESP32-S3 | not run |
 
-The Windows results are from commit `afa8136` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
+The Windows results are from commit `fafa24e` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
 
 Update a row, and the [capability matrix](../capabilities.md) when it is affected, after a run on a new target or with a different result.
 
