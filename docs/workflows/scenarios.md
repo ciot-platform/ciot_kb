@@ -93,7 +93,7 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 | Suite | Scenario | Targets | Last result |
 |---|---|---|---|
 | `core` | `core-read` | all with a testbench | Windows: `pass` |
-| `core` | `core-busy-host` | Windows, Linux, WSL | Windows: `fail` in 3 of 3 runs. 4 or 5 of 32 requests got no answer. |
+| `core` | `core-busy-host` | Windows, Linux, WSL | Windows: `fail` in every run, [ciot_c#153](https://github.com/ciot-platform/ciot_c/issues/153) |
 | `core` | `core-busy-wifi` | ESP32, ESP32-S3 | not run |
 | `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | not run |
 | `uart` | `uart-link` | ESP32, ESP32-S3, nRF52 | not run |
@@ -101,11 +101,11 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 | `http` | `http-client` | see `scenario list` | Windows: `pass`, `observed` |
 | `mqtt` | `mqtt-publish` | see `scenario list` | Windows: `pass`, `observed` |
 | `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `pass`, `observed` |
-| `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows: `fail`. Still disconnected 45 s after the broker was back. |
+| `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155) |
 | `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
 | `ota` | `ota-esp32` | ESP32, ESP32-S3 | not run |
 
-The Windows results are from the testbench build `ceb4f29a-c65b8116`, which is not on the `develop` branch of `ciot_c` yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
+The Windows results are from commit `afa8136` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
 
 Update a row, and the [capability matrix](../capabilities.md) when it is affected, after a run on a new target or with a different result.
 

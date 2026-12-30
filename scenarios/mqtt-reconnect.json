@@ -5,6 +5,9 @@
   "covers": "The MQTT client notices that the broker is gone, and connects again by itself when it is back.",
   "targets": ["windows", "linux", "wsl", "esp32", "esp32s3"],
   "timeout_seconds": 1800,
+  "known_issues": [
+    {"issue": "ciot-platform/ciot_c#155", "targets": ["windows", "linux", "wsl"], "effect": "The client stays disconnected after the broker is back."}
+  ],
   "steps": [
     {"do": "build"},
     {"do": "deploy"},
