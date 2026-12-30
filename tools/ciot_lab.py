@@ -19,8 +19,9 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import local_state as lab  # noqa: E402
-from ciot_build import DEFAULT_PROJECTS, WIFI_SETTINGS, build  # noqa: E402
-from ciot_client import redact  # noqa: E402
+from ciot_build import DEFAULT_PROJECTS, WIFI_SETTINGS, build, local_secrets  # noqa: E402
+from ciot_client import load_protocol, redact  # noqa: E402
+from ciot_run import monitor_device, run_program  # noqa: E402
 
 KB_ROOT = Path(__file__).resolve().parents[1]
 ESP_TARGETS = {"esp32", "esp32s3", "esp8266"}
@@ -30,6 +31,7 @@ PROGRAMMING = {"flash", "erase", "reset", "recover"}
 DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
 VERSION = re.compile(r"\d+\.\d+(?:\.\d+)*[a-z]?")
 EXIT_CODES = {"pass": 0, "blocked": 5, "fail": 6}
+MAX_RUN_SECONDS = 3600
 
 
 def host_target() -> str:
@@ -491,15 +493,62 @@ def resources(args: argparse.Namespace) -> int:
     return 0
 
 
+def report_result(result: dict[str, Any]) -> int:
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return EXIT_CODES[result["result"]]
+
+
 def build_target(args: argparse.Namespace) -> int:
     context = Context(host_target(), find_tools(), {"ciot_c": find_repo("ciot_c")}, ports=[])
     if reasons := build_reasons(args.target, context):
-        result = {"result": "blocked", "reasons": reasons, "target": args.target}
-    else:
-        project = args.project or DEFAULT_PROJECTS[args.target]
-        result = build(args.target, project, args.sdkconfig, context.tools, lambda: find_repo("ciot_c"))
-    print(json.dumps(result, indent=2, sort_keys=True))
-    return EXIT_CODES[result["result"]]
+        return report_result({"result": "blocked", "reasons": reasons, "target": args.target})
+    project = args.project or DEFAULT_PROJECTS[args.target]
+    return report_result(build(args.target, project, args.sdkconfig, context.tools, lambda: find_repo("ciot_c")))
+
+
+def ciot_c_path() -> Path:
+    path = find_repo("ciot_c")["path"]
+    if not path:
+        raise ValueError("the ciot_c checkout was not found (set CIOT_PATH)")
+    return Path(path)
+
+
+def run_host(args: argparse.Namespace) -> int:
+    target = host_target()
+    manifest = args.manifest or lab.state_path().parent / "builds" / target / "manifest.json"
+    known = local_secrets(ciot_c_path())
+    return report_result(run_program(target, args.program, manifest, args.seconds, args.expect, known))
+
+
+def monitor(args: argparse.Namespace) -> int:
+    source = ciot_c_path()
+    protocol = load_protocol(str(source / "scripts"))
+    known = local_secrets(source)
+    return report_result(
+        monitor_device(args.device, args.owner, args.profile, args.seconds, args.expect, known, protocol)
+    )
+
+
+def duration(value: str) -> float:
+    seconds = float(value)
+    if not 0 < seconds <= MAX_RUN_SECONDS:
+        raise argparse.ArgumentTypeError(f"must be above 0 and at most {MAX_RUN_SECONDS}")
+    return seconds
+
+
+def pattern(value: str) -> str:
+    try:
+        re.compile(value)
+    except re.error as error:
+        raise argparse.ArgumentTypeError(f"invalid regular expression: {error}") from error
+    return value
+
+
+def add_run_arguments(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--seconds", type=duration, default=10.0, help="maximum duration")
+    subparser.add_argument(
+        "--expect", type=pattern, action="append", default=[], help="regular expression that a log line must match; repeatable"
+    )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -513,6 +562,17 @@ def parser() -> argparse.ArgumentParser:
     builder.add_argument("--project", help="project folder inside ciot_c; the default is the target's example")
     builder.add_argument("--sdkconfig", help="ESP configuration file inside ciot_c; the default is the project's sdkconfig")
     builder.set_defaults(handler=build_target)
+    runner = subcommands.add_parser("run", help="run one built host program and keep the evidence")
+    runner.add_argument("--program", required=True, help="name of a program in the build manifest")
+    runner.add_argument("--manifest", type=Path, help="build manifest; the default is the last build for this host")
+    add_run_arguments(runner)
+    runner.set_defaults(handler=run_host)
+    watcher = subcommands.add_parser("monitor", help="record the serial output of one registered board")
+    watcher.add_argument("--device", required=True)
+    watcher.add_argument("--owner", help="lease owner of the calling session")
+    watcher.add_argument("--profile", default="runtime", help="saved serial profile")
+    add_run_arguments(watcher)
+    watcher.set_defaults(handler=monitor)
     return result
 
 

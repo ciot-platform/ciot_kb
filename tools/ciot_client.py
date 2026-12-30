@@ -25,7 +25,6 @@ from typing import Any, Callable, Iterator
 # is told apart from a frame as soon as the two bytes after it arrive.
 MAX_PAYLOAD = 2048
 IDLE_SECONDS = 0.1
-MAX_EVENTS = 256
 MAX_LOG_BYTES = 256 * 1024
 MAX_LINE_BYTES = 8 * 1024
 READ_ATTEMPTS = 3
@@ -530,6 +529,7 @@ class Redactor:
 
     def __init__(self) -> None:
         self._known: set[str] = set()
+        self._after_binary = False
 
     def learn(self, message: Any) -> None:
         for value in _secret_values(message):
@@ -550,16 +550,15 @@ class Redactor:
 
     def lines(self, data: bytes) -> str:
         output: list[str] = []
-        after_binary = False
         for line in data.decode("utf-8", errors="replace").splitlines(keepends=True):
             binary = BINARY_TEXT.search(line) is not None
             # A newline can be part of the binary data, so the line after it is not trusted either.
-            if binary or after_binary:
+            if binary or self._after_binary:
                 if not output or output[-1] != OMITTED_LINE + "\n":
                     output.append(OMITTED_LINE + "\n")
             else:
                 output.append(self.text(line))
-            after_binary = binary
+            self._after_binary = binary
         return "".join(output)
 
     def message(self, message: Any) -> dict[str, Any]:
@@ -608,14 +607,17 @@ class Response:
 
 
 class CiotClient:
-    """Send requests and match their responses. Other messages are kept in `events`."""
+    """Send requests and match their responses.
+
+    Other messages are kept in `events`, without a limit: a caller that runs for long must take them out.
+    """
 
     def __init__(self, transport: Transport, protocol: SimpleNamespace, timeout: float = 3.0) -> None:
         self.transport = transport
         self.protocol = protocol
         self.timeout = timeout
         self.redactor = Redactor()
-        self.events: deque[Any] = deque(maxlen=MAX_EVENTS)
+        self.events: deque[Any] = deque()
         self._log = b""
         # A random start keeps late responses to an earlier session from matching.
         self._next_id = secrets.randbelow(2**31) + 1

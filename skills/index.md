@@ -5,7 +5,7 @@ Project skills are stored in `.github/skills/`. Load the narrowest skill needed 
 - `ciot-environment-check`: preflight target, SDK, and tool availability.
 - `ciot-firmware-build`: build Windows, Linux/WSL, ESP32, ESP32-S3, ESP8266, or nRF52 firmware with a manifest.
 - `ciot-firmware-flash`: program ESP32 or nRF52 using a confirmed target/profile.
-- `ciot-firmware-run`: run/monitor a desktop or embedded target.
+- `ciot-firmware-run`: run a desktop program or monitor a board for a bounded time, with an evidence bundle.
 - `ciot-core-inspect`: get config, status, and info through CIOT Core.
 - `ciot-device-uart`: interact with a device over CIOT UART.
 - `ciot-device-http`: interact with a CIOT HTTP client/server.

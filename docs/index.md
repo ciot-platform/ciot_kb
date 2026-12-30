@@ -13,6 +13,7 @@
 - [ESP32](platforms/esp32.md)
 - [nRF52 PCA10040](platforms/nrf52-pca10040.md)
 - [Firmware build](workflows/firmware-build.md)
+- [Run evidence](workflows/run-evidence.md)
 
 ## CIOT architecture
 
