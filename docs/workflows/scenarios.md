@@ -105,20 +105,20 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 |---|---|---|---|
 | `core` | `core-read` | all with a testbench | Windows, WSL, ESP32, ESP32-S3: `pass` |
 | `core` | `core-busy-host` | Windows, Linux, WSL | Windows: `fail` in every run, WSL: in 4 of 5, [ciot_c#153](https://github.com/ciot-platform/ciot_c/issues/153). In the other WSL run the requests did not collide (`blocked`). |
-| `core` | `core-busy-wifi` | ESP32, ESP32-S3 | ESP32: `fail`, [ciot_c#167](https://github.com/ciot-platform/ciot_c/issues/167). The burst itself passed in 5 of 6 runs. |
+| `core` | `core-busy-wifi` | ESP32, ESP32-S3 | ESP32: `pass` |
 | `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | ESP32, ESP32-S3: `pass` |
 | `uart` | `uart-link` | ESP32, ESP32-S3, nRF52 | ESP32: `pass` |
 | `gpio` | `gpio-output` | see `scenario list` | Windows, WSL: `pass`, `simulated`. ESP32, ESP32-S3: `pass`, `api_reported` |
 | `http` | `http-client` | see `scenario list` | Windows, WSL, ESP32, ESP32-S3: `pass`, `observed` |
 | `mqtt` | `mqtt-publish` | see `scenario list` | Windows, WSL, ESP32, ESP32-S3: `pass`, `observed` |
-| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows, WSL: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166). ESP32: `fail` in 4 of 10 runs, ESP32-S3: in 1 of 5, partly [ciot_c#169](https://github.com/ciot-platform/ciot_c/issues/169) |
+| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows, WSL: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166). ESP32: `pass` in 17 of 19 runs, ESP32-S3: in 20 of 20 |
 | `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows, WSL: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155). ESP32, ESP32-S3: `pass` |
 | `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
 | `ota` | `ota-esp32` | ESP32, ESP32-S3 | ESP32: `pass` |
 
-The board results are from commits `fafa24e` (0.30.0.2) and `b852111` (0.30.0.3) of `ciot_c`, both on the `develop` branch and included in `v0.30.0.3-alpha`. The Windows and WSL results were repeated with `d6517bf` (0.30.0.5). Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and the ESP32-S3 results are from a board with only the native USB port connected, over HTTP. On that board, `uart-link`, `core-busy-wifi`, and `ota-esp32` cannot run, because they need UART 0. No instrument measured the pins. WSL is the only Linux host used so far.
+The board results are from commit `16770fd` (0.30.0.5) of `ciot_c`, and the Windows and WSL results from `d6517bf`, the commit before it, which differs only in the ESP HTTP servers. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and the ESP32-S3 results are from a board with only the native USB port connected, over HTTP. On that board, `uart-link`, `core-busy-wifi`, and `ota-esp32` cannot run, because they need UART 0. No instrument measured the pins. WSL is the only Linux host used so far.
 
-Two of the ESP32 failures of `mqtt-reconfigure` are not explained: the fixture received the packets of the board seconds late, or not at all. The same is true for the one burst that timed out.
+The two ESP32 failures of `mqtt-reconfigure` come from late or lost packets between the board and this host, and their cause is not known. In one the broker never saw the connection. In the other the answer reached the broker 18 ms after the 5 s limit. A `core-read` on the ESP32-S3 also got no answer once, and passed in the next 6 runs. The test network lost 3 of 25 pings to that board.
 
 Update a row, and the [capability matrix](../capabilities.md) when it is affected, after a run on a new target or with a different result.
 
