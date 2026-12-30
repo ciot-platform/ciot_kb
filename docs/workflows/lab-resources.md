@@ -16,7 +16,7 @@ python tools/ciot_lab.py resources --owner <session-name>
 | `repos` | `ciot_c` and `ciot_protos` path, branch, commit, and dirty state |
 | `targets` | Whether each target can be built and, for host targets, run |
 | `devices` | Registered boards with lease, grants, connected ports, endpoints, transports, and operations |
-| `fixtures` | Endpoints saved for this host, such as a broker, and whether the untracked Wi-Fi settings file exists |
+| `fixtures` | Endpoints saved for this host, such as a broker, and whether the untracked Wi-Fi settings hold a test network |
 | `unregistered_ports` | Connected ports that no device is bound to |
 | `notes` | Problems that do not belong to one entry |
 

@@ -18,8 +18,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import ciot_fixtures as fixtures  # noqa: E402
 import local_state as lab  # noqa: E402
-from ciot_build import DEFAULT_PROJECTS, WIFI_SETTINGS, build, local_secrets  # noqa: E402
+from ciot_build import DEFAULT_PROJECTS, build, local_secrets  # noqa: E402
 from ciot_client import load_protocol, redact  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
 
@@ -482,7 +483,7 @@ def detect(owner: str | None) -> Context:
         repos=repos,
         ports=ports,
         ports_error=error,
-        wifi_settings=bool(ciot_c) and (Path(ciot_c) / WIFI_SETTINGS).is_file(),
+        wifi_settings=bool(ciot_c) and fixtures.wifi_credentials(Path(ciot_c)) is not None,
         owner=owner,
     )
 
@@ -529,6 +530,46 @@ def monitor(args: argparse.Namespace) -> int:
     )
 
 
+def fixture(args: argparse.Namespace) -> int:
+    try:
+        if args.action == "start":
+            found = [fixtures.start(args.kind, args.owner, args.bind, args.port, args.seconds, args.file)]
+        elif args.action == "status":
+            found = fixtures.status(args.id)
+        elif args.action == "set":
+            faults = {} if args.clear_faults else dict(args.fault) or None
+            if faults is None and args.online is None:
+                raise ValueError("nothing to set: use --fault, --clear-faults, --pause, or --resume")
+            found = [fixtures.change(args.id, args.owner, args.online, faults)]
+        else:
+            found = [fixtures.stop(args.id, args.owner)]
+    except (fixtures.FixtureError, OSError, ValueError) as error:
+        return report_result({"result": "blocked", "reasons": [str(error)]})
+    reasons = [f"{item['id']} is {item['health']}" for item in found if item.get("health") in ("lost", "failed")]
+    return report_result({"result": "fail" if reasons else "pass", "reasons": reasons, "fixtures": found})
+
+
+def fault(value: str) -> tuple[str, Any]:
+    name, _, setting = value.partition("=")
+    limits: dict[str, tuple[Any, int, int]] = {
+        "delay": (float, 0, 600),
+        "status": (int, 200, 599),
+        "count": (int, 1, 1000000),
+    }
+    if name in ("drop", "truncate", "mute") and not setting:
+        return name, True
+    if name not in limits:
+        raise argparse.ArgumentTypeError(f"unknown fault: {value}")
+    kind, low, high = limits[name]
+    try:
+        number = kind(setting)
+    except ValueError:
+        number = -1
+    if not low <= number <= high:
+        raise argparse.ArgumentTypeError(f"{name} needs a value from {low} to {high}")
+    return name, number
+
+
 def duration(value: str) -> float:
     seconds = float(value)
     if not 0 < seconds <= MAX_RUN_SECONDS:
@@ -573,7 +614,39 @@ def parser() -> argparse.ArgumentParser:
     watcher.add_argument("--profile", default="runtime", help="saved serial profile")
     add_run_arguments(watcher)
     watcher.set_defaults(handler=monitor)
+    add_fixture_commands(subcommands.add_parser("fixture", help="control local HTTP and MQTT test peers"))
     return result
+
+
+def add_fixture_commands(group: argparse.ArgumentParser) -> None:
+    group.set_defaults(handler=fixture)
+    actions = group.add_subparsers(dest="action", required=True)
+    starter = actions.add_parser("start")
+    starter.add_argument("kind", choices=tuple(fixtures.FAULTS))
+    starter.add_argument("--owner", required=True, help="session that may change and stop the fixture")
+    starter.add_argument("--bind", default=fixtures.LOOPBACK, help="IPv4 address of the test interface")
+    starter.add_argument("--port", type=int, default=0, help="0 selects a free port")
+    starter.add_argument("--seconds", type=duration, default=1800.0, help="the fixture ends by itself after this time")
+    starter.add_argument("--file", type=Path, action="append", default=[], help="file served by an http fixture; repeatable")
+    reader = actions.add_parser("status")
+    reader.add_argument("--id")
+    setter = actions.add_parser("set")
+    faults = setter.add_mutually_exclusive_group()
+    faults.add_argument(
+        "--fault",
+        type=fault,
+        action="append",
+        default=[],
+        help="http: delay=SECONDS, status=CODE, truncate, drop, count=REQUESTS; mqtt: mute; repeatable",
+    )
+    faults.add_argument("--clear-faults", action="store_true")
+    network = setter.add_mutually_exclusive_group()
+    network.add_argument("--pause", dest="online", action="store_false", default=None, help="close the port and connections")
+    network.add_argument("--resume", dest="online", action="store_true", default=None, help="listen on the same port again")
+    stopper = actions.add_parser("stop")
+    for subparser in (setter, stopper):
+        subparser.add_argument("--id", required=True)
+        subparser.add_argument("--owner", required=True)
 
 
 def main() -> int:

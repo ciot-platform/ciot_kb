@@ -14,6 +14,7 @@
 - [nRF52 PCA10040](platforms/nrf52-pca10040.md)
 - [Firmware build](workflows/firmware-build.md)
 - [Run evidence](workflows/run-evidence.md)
+- [Network fixtures](workflows/network-fixtures.md)
 
 ## CIOT architecture
 

@@ -10,7 +10,7 @@ python tools/ciot_lab.py build --target esp32
 |---|---|
 | `--target` | A target listed by `ciot_lab.py resources` |
 | `--project` | Project folder inside `ciot_c`. The default is the whole repository for host targets and the reference example for the others. |
-| `--sdkconfig` | ESP configuration file inside `ciot_c`. The default is the `sdkconfig` of the project. |
+| `--sdkconfig` | ESP configuration file inside `ciot_c`. The default is the `sdkconfig.defaults` of the project, or its `sdkconfig` when it has no defaults. |
 
 ## Result
 
@@ -30,6 +30,7 @@ The build does not write to the checkout. Tracked `sdkconfig` files are copied f
 
 ## Notes
 
+- The firmware for tests is in `examples/testbench`: use `--project examples/testbench/esp32` for ESP32 and ESP32-S3, `examples/testbench/nrf` for nRF52, and `examples/testbench/host` for host targets.
 - For ESP32-S3, the settings of the ESP32 example are reused without the values that belong to the chip. The manifest then shows `derived_for_target`.
 - `wifi_settings_file` tells whether the untracked Wi-Fi settings were compiled in. Such an image contains credentials: do not publish it. Their values are removed from the log and the manifest.
 - ESP-IDF does not need to be active. The command loads the environment of the installation that `resources` lists first.

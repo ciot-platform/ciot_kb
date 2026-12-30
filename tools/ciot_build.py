@@ -230,9 +230,14 @@ class Builder:
         values["PATH"] = values["PATH"] + os.pathsep + self.environment.get("PATH", "")
         self.environment.update(values)
 
+    def original_sdkconfig(self) -> Path:
+        """Prefer the defaults of a project that has them: its sdkconfig is a generated local file."""
+        defaults = self.project / "sdkconfig.defaults"
+        return self.sdkconfig or (defaults if defaults.is_file() else self.project / "sdkconfig")
+
     def copy_sdkconfig(self, chip_specific: bool) -> Path:
         """Copy the configuration, because the build tools rewrite the file they are given."""
-        original = self.sdkconfig or self.project / "sdkconfig"
+        original = self.original_sdkconfig()
         text = original.read_text(encoding="utf-8")
         self.configuration["sdkconfig"] = original.relative_to(self.source).as_posix()
         self.configuration["sdkconfig_sha256"] = sha256(original)
@@ -246,9 +251,9 @@ class Builder:
         idf = self.tools["esp_idf"][0]
         self.toolchain = {"esp_idf": {"path": idf["path"], "version": idf["version"]}}
         self.load_idf(idf)
-        original = self.sdkconfig or self.project / "sdkconfig"
-        same_chip = f'CONFIG_IDF_TARGET="{self.target}"' in original.read_text(encoding="utf-8").splitlines()
-        self.configuration["derived_for_target"] = not same_chip
+        lines = self.original_sdkconfig().read_text(encoding="utf-8").splitlines()
+        same_chip = f'CONFIG_IDF_TARGET="{self.target}"' in lines
+        self.configuration["derived_for_target"] = not same_chip and any(CHIP_CONFIG.match(line) for line in lines)
         copy = self.copy_sdkconfig(same_chip)
         options = [f"-DSDKCONFIG={self.output / 'sdkconfig'}", f"-DIDF_TARGET={self.target}"]
         if not same_chip:
