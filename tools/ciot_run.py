@@ -85,6 +85,13 @@ class Recorder:
             self._inspect(self._partial.decode("utf-8", errors="replace"), LONG_LINE)
             self._partial = b""
 
+    def boundary(self) -> int:
+        """Return the number of the last line that can hold text received so far, also when it is unfinished."""
+        return self.lines + bool(self._partial and not self._long)
+
+    def booted_after(self, line: int) -> bool:
+        return any(start["line"] > line for start in self.starts)
+
     def close(self) -> None:
         if self._partial and not self._long:
             # It can end inside a secret that is only recognized as a whole.

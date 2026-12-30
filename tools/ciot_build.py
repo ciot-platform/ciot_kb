@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -128,8 +129,12 @@ def local_secrets(source: Path) -> list[str]:
 
 
 class Builder:
-    def __init__(self, target: str, source: Path, project: Path, sdkconfig: Path | None, output: Path, tools: dict[str, Any]):
+    def __init__(
+        self, target: str, source: Path, project: Path, sdkconfig: Path | None, output: Path, tools: dict[str, Any],
+        build_id: str,
+    ):
         self.target = target
+        self.build_id = build_id
         self.source = source
         self.project = project
         self.sdkconfig = sdkconfig
@@ -189,6 +194,7 @@ class Builder:
         self.run("configure", [
             cmake, "-S", str(self.project), "-B", str(self.build), "-G", generator, "-DCMAKE_BUILD_TYPE=Debug",
             f"-DCMAKE_MAKE_PROGRAM={program}", f"-DCMAKE_C_COMPILER={tools['c_compiler']['path']}",
+            f"-DCIOT_BUILD_ID={self.build_id}",
         ])
         self.run("build", [cmake, "--build", str(self.build), "--parallel", str(os.cpu_count() or 1)])
         programs = [artifact(path, "program") for path in sorted(self.build.rglob("*")) if is_program(path)]
@@ -266,7 +272,9 @@ class Builder:
         same_chip = f'CONFIG_IDF_TARGET="{self.target}"' in lines
         self.configuration["derived_for_target"] = not same_chip and any(CHIP_CONFIG.match(line) for line in lines)
         copy = self.copy_sdkconfig(same_chip)
-        options = [f"-DSDKCONFIG={self.output / 'sdkconfig'}", f"-DIDF_TARGET={self.target}"]
+        options = [
+            f"-DSDKCONFIG={self.output / 'sdkconfig'}", f"-DIDF_TARGET={self.target}", f"-DCIOT_BUILD_ID={self.build_id}"
+        ]
         if not same_chip:
             options.append(f"-DSDKCONFIG_DEFAULTS={copy}")
         self.run("build", [
@@ -314,6 +322,7 @@ class Builder:
             self.tools["make"]["path"], f"-j{os.cpu_count() or 1}", f"CIOT_PATH={self.source.parent.as_posix()}",
             f"NRF_PATH={sdk.parent.as_posix()}", f"GNU_INSTALL_ROOT={Path(gcc['path']).parent.as_posix()}/",
             f"GNU_VERSION={gcc['version']}", "GNU_PREFIX=arm-none-eabi", f"OUTPUT_DIRECTORY={self.build.as_posix()}",
+            f"CIOT_BUILD_ID={self.build_id}",
         ], cwd=self.project / "pca10040" / "armgcc")
         return [
             artifact(sdk / SOFTDEVICE, "softdevice"),
@@ -346,7 +355,10 @@ def build(
         if output.exists():
             shutil.rmtree(output)
         output.mkdir(parents=True)
-        builder = Builder(target, source, project_path, config_path, output, tools)
+        # The random part tells apart builds of one commit, which can differ in configuration or local changes.
+        # The ESP8266 makefile does not pass an ID to the firmware.
+        build_id = "" if target == "esp8266" else f"{before['commit'][:8]}-{secrets.token_hex(4)}"
+        builder = Builder(target, source, project_path, config_path, output, tools, build_id)
         configurations = [config_path or project_path / "sdkconfig"]
         started = time.time()
         result, reasons, artifacts, inputs = "pass", [], [], ""
@@ -365,6 +377,7 @@ def build(
             "reasons": [builder.clean(reason) for reason in reasons],
             "target": target,
             "project": project,
+            "build_id": build_id,
             "source": {**before, "version": firmware_version(source), "inputs_sha256": inputs},
             "configuration": builder.configuration,
             "toolchain": builder.toolchain,

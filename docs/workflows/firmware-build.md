@@ -20,7 +20,9 @@ python tools/ciot_lab.py build --target esp32
 | `blocked` | 5 | A toolchain is missing or could not be started. Nothing is known about the source. |
 | `fail` | 6 | The build or the host tests failed, an artifact is missing, or the checkout changed during the build |
 
-The output is the manifest: source commit and dirty state, configuration, toolchain versions, artifacts with SHA-256, and test totals. ESP32 images include their flash offsets. A build with `dirty` set to `true` cannot be reproduced from the commit alone. `inputs_sha256` identifies the content of the source files and the configuration, and the build fails when that content changes before it ends.
+The output is the manifest: source commit and dirty state, configuration, toolchain versions, artifacts with SHA-256, and test totals. ESP32 images include their flash offsets. A build with `dirty` set to `true` cannot be reproduced from the commit alone. `inputs_sha256` identifies the content of the source files and the configuration, and the build fails when that content changes before it ends. `configuration.irreversible` names enabled options that write eFuses; the [flash command](firmware-flash.md) refuses such an image.
+
+`build_id` is different for every build and is compiled into the image. The firmware reports it in the `build_id` field of the SYS info, which proves that the image of this manifest is the one running. It stays empty for ESP8266, and for `ciot_c` versions without that field.
 
 ## Files
 

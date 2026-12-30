@@ -22,6 +22,7 @@ import ciot_fixtures as fixtures  # noqa: E402
 import local_state as lab  # noqa: E402
 from ciot_build import DEFAULT_PROJECTS, build, local_secrets  # noqa: E402
 from ciot_client import load_protocol, redact  # noqa: E402
+from ciot_control import BLINK_MS, HOST_URL, control  # noqa: E402
 from ciot_flash import ESP_TARGETS, FLASH_BAUD, known_good_manifest, operate  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
 
@@ -549,6 +550,43 @@ def board_operation(args: argparse.Namespace) -> int:
     return report_result(operate(args.command, args.device, args.owner, args.profile, tools, known, **options))
 
 
+def api_control(args: argparse.Namespace) -> int:
+    source = ciot_c_path()
+    protocol = load_protocol(str(source / "scripts"))
+    entries = getattr(args, "pin", [])
+    pins = dict(entries)
+    if len(pins) != len(entries):
+        raise ValueError("each pin can be given only once")
+    options = {"blink_ms": args.blink_ms} if args.action == "configure" else {}
+    return report_result(
+        control(
+            args.action, args.device, args.owner, protocol, local_secrets(source), pins,
+            args.transport, args.profile, getattr(args, "url", HOST_URL), **options,
+        )
+    )
+
+
+def pin_number(value: str) -> int:
+    if not re.fullmatch(r"\d{1,3}", value):
+        raise argparse.ArgumentTypeError(f"invalid pin number: {value}")
+    return int(value)
+
+
+def pin_config(value: str) -> tuple[int, tuple[str, str]]:
+    number, _, setting = value.partition("=")
+    mode, _, pull = setting.partition(":")
+    if mode not in ("input", "output") or pull not in ("", "up", "down"):
+        raise argparse.ArgumentTypeError(f"expected PIN=input|output[:up|down], not {value}")
+    return pin_number(number), (mode, pull or "disabled")
+
+
+def pin_state(value: str) -> tuple[int, str]:
+    number, _, state = value.partition("=")
+    if state not in ("low", "high", "blinking"):
+        raise argparse.ArgumentTypeError(f"expected PIN=low|high|blinking, not {value}")
+    return pin_number(number), state
+
+
 def fixture(args: argparse.Namespace) -> int:
     try:
         if args.action == "start":
@@ -620,7 +658,7 @@ def parser() -> argparse.ArgumentParser:
     builder = subcommands.add_parser("build", help="build one ciot_c target and write an artifact manifest")
     builder.add_argument("--target", required=True, choices=BUILD_TARGETS)
     builder.add_argument("--project", help="project folder inside ciot_c; the default is the target's example")
-    builder.add_argument("--sdkconfig", help="ESP configuration file inside ciot_c; the default is the project's sdkconfig")
+    builder.add_argument("--sdkconfig", help="ESP configuration file inside ciot_c; see docs/workflows/firmware-build.md")
     builder.set_defaults(handler=build_target)
     runner = subcommands.add_parser("run", help="run one built host program and keep the evidence")
     runner.add_argument("--program", required=True, help="name of a program in the build manifest")
@@ -651,8 +689,39 @@ def parser() -> argparse.ArgumentParser:
                 "--save-known-good", action="store_true", help="keep the image for recover, if the Core answers over UART"
             )
         operator.set_defaults(handler=board_operation)
+    add_control_commands(subcommands)
     add_fixture_commands(subcommands.add_parser("fixture", help="control local HTTP and MQTT test peers"))
     return result
+
+
+def add_control_commands(subcommands: Any) -> None:
+    actions = subcommands.add_parser("gpio", help="configure, set, and read GPIO through the CIOT API").add_subparsers(
+        dest="action", required=True
+    )
+    configure = actions.add_parser("configure", help="replace the GPIO configuration")
+    configure.add_argument(
+        "--pin", type=pin_config, action="append", required=True, help="PIN=input|output[:up|down]; repeatable"
+    )
+    configure.add_argument("--blink-ms", type=int, choices=range(10, 60001), default=BLINK_MS, metavar="MS")
+    setter = actions.add_parser("set", help="change output pins")
+    setter.add_argument("--pin", type=pin_state, action="append", required=True, help="PIN=low|high|blinking; repeatable")
+    reader = actions.add_parser("read", help="read every configured pin")
+    restarter = subcommands.add_parser("restart", help="restart one registered board through SYS and require proof")
+    restarter.set_defaults(action="restart")
+    for subparser in (configure, setter, reader, restarter):
+        if subparser is restarter:
+            subparser.add_argument("--device", required=True)
+        else:
+            where = subparser.add_mutually_exclusive_group(required=True)
+            where.add_argument("--device")
+            where.add_argument(
+                "--host", dest="url", nargs="?", const=HOST_URL, default=HOST_URL, metavar="URL",
+                help=f"use a host program on this computer, by default at {HOST_URL}",
+            )
+        subparser.add_argument("--owner", help="owner of the active lease")
+        subparser.add_argument("--transport", choices=("uart", "http"), default="uart", help="for registered boards")
+        subparser.add_argument("--profile", help="saved serial or endpoint profile")
+        subparser.set_defaults(handler=api_control)
 
 
 def add_fixture_commands(group: argparse.ArgumentParser) -> None:

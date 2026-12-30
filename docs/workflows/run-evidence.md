@@ -38,8 +38,10 @@ Each run has its own folder in `runs`, next to the local state file and outside 
 | `summary.json` | The printed result: reasons, faults, times, and program source or device identity |
 | `output.log` | Redacted output, limited to 5 MB. Later output is still searched for faults. Lines that arrive in pieces longer than 8 KB are searched but not written. |
 | `messages.jsonl` | CIOT messages that the board sent on the same port, redacted |
-| `build.json` | Copy of the build manifest, for host programs |
+| `build.json` | Copy of the build manifest, for host programs and for `flash` and `recover` |
 | `work/` | Working directory of the host program |
+
+The [flash](firmware-flash.md) and [hardware control](hardware-control.md) commands keep the same kind of bundle.
 
 A monitor bundle does not tell which image is on the board. Files that a program writes to `work/` are not redacted.
 

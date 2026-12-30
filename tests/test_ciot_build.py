@@ -174,6 +174,12 @@ class FirmwareBuildTests(BuildTestCase):
         defaults = Path(manifest["log"]).with_name("sdkconfig.defaults")
         self.assertEqual(defaults.read_text(encoding="utf-8"), "CONFIG_KEEP=y\n")
 
+    def test_every_build_gets_its_own_id(self) -> None:
+        with self.fake_idf("esp32"):
+            ids = [self.build("esp32", self.tools)["build_id"] for _ in range(2)]
+        self.assertRegex(ids[0], r"^abc-[0-9a-f]{8}$")
+        self.assertNotEqual(*ids)
+
     def test_options_that_change_efuses_are_named(self) -> None:
         generated = "# CONFIG_SECURE_BOOT is not set\nCONFIG_SECURE_BOOT_V2_RSA_SUPPORTED=y\n"
         with self.fake_idf("esp32", generated=generated):

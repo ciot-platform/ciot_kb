@@ -43,7 +43,7 @@ A lease reserves one device for one session. Acquire it before the first operati
 - `python tools/local_state.py acquire-lease --id <device-id> --owner <session-name> --ttl-seconds <seconds>`
 - `python tools/local_state.py release-lease --id <device-id> --owner <session-name>`
 
-Acquiring again with the same owner renews the lease. The `flash`, `reset`, `erase`, and `recover` commands require a lease of the calling session. Another owner is refused until the lease is released or expires; an expired lease can be taken over and the previous owner is reported. Do not reuse another session's owner name.
+Acquiring again with the same owner renews the lease. The `flash`, `reset`, `erase`, `recover`, `restart`, `gpio configure`, and `gpio set` commands require a lease of the calling session. Another owner is refused until the lease is released or expires; an expired lease can be taken over and the previous owner is reported. Do not reuse another session's owner name.
 
 ## Exit codes
 

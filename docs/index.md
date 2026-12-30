@@ -15,6 +15,7 @@
 - [Firmware build](workflows/firmware-build.md)
 - [Firmware flash and recovery](workflows/firmware-flash.md)
 - [Run evidence](workflows/run-evidence.md)
+- [Hardware control](workflows/hardware-control.md)
 - [Network fixtures](workflows/network-fixtures.md)
 
 ## CIOT architecture
