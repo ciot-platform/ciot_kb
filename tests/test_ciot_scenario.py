@@ -67,6 +67,56 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(step):
                 self.assert_invalid(scenario(step), text)
 
+    def test_expectations_must_fit_the_field(self) -> None:
+        def read(iface: str, data: str, path: str, value) -> dict:
+            return scenario({"do": "read", "iface": iface, "data": data, "expect": {path: value}})
+
+        for case in (
+            ("CIOT", "info", "info.ifaces.0", "IFACE_TYPE_CIOT"),
+            ("CIOT", "info", "info.version.1", {"min": 1}),
+            ("CIOT", "info", "info.ifaces", {"size": 3}),
+            ("SYS", "info", "info.features.gpio", {"not": False}),
+            ("SYS", "status", "status.lifetime", {"min": 0, "not": {"max": 3}}),
+        ):
+            with self.subTest(case):
+                self.check(read(*case))
+        for case, text in (
+            (("SYS", "status", "status.lifetime.0", 1), "not a list"),
+            (("CIOT", "info", "info.ifaces", 1), "needs an index"),
+            (("CIOT", "info", "info.ifaces.0", "IFACE_TYPE_TOASTER"), "has no value"),
+            (("CIOT", "info", "info.ifaces.0", {"not": "IFACE_TYPE_TOASTER"}), "has no value"),
+            (("CIOT", "info", "info", {"not": 1}), "cannot be used"),
+            (("SYS", "status", "status.lifetime", {"hex": "00"}), "cannot be used"),
+            (("SYS", "status", "status.lifetime", {"min": "1"}), "needs a number"),
+            (("SYS", "status", "status.lifetime", {"not": {"not": "x"}}), "expected a number"),
+            (("SYS", "info", "info.features.gpio", 1), "true or false"),
+            (("SYS", "info", "info.hw_name", {"min": 1}), "cannot be used"),
+            (("SYS", "info", "info.hw_name", {"match": "("}), "expectation for info.hw_name"),
+            (("CIOT", "info", "info.version", {"ip": "1.2.3"}), "invalid bytes"),
+            (("CIOT", "info", "info.version", {"size": 1.5}), "whole number"),
+        ):
+            with self.subTest(case):
+                self.assert_invalid(read(*case), text)
+
+    def test_counts_must_be_whole_numbers(self) -> None:
+        burst = {"do": "burst", "iface": "SYS", "data": "info", "count": 4, "min_ok": 1}
+        self.check(scenario(burst))
+        for change in ({"count": 4.5}, {"min_ok": 5}, {"over": "WIFI", "port": 80.5}):
+            with self.subTest(change):
+                self.assert_invalid(scenario({**burst, **change}), "whole number")
+        self.assert_invalid(scenario({**CONFIGURE, "blink_ms": 500.5}), "whole number")
+
+    def test_references_are_checked_for_each_kind_of_target(self) -> None:
+        both = ["esp32", "windows"]
+        start = {"do": "fixture_start", "id": "peer", "kind": "http"}
+        events = {"do": "fixture_events", "id": "peer", "event": "request", "max": 0}
+        self.check(scenario({**start, "on": "board"}, {**start, "on": "host"}, events, targets=both))
+        self.assert_invalid(scenario({**start, "on": "board"}, events, targets=both), "step 2: fixture peer was not started")
+        send = {"do": "send", "iface": "OTA", "data": {"config": {"url": "${peer.url}"}}}
+        self.assert_invalid(scenario({**start, "on": "host"}, send, targets=both), "unknown placeholder")
+        self.assert_invalid(scenario(events, {**start, "on": "host"}, targets=["esp32"]), "was not started")
+        self.assert_invalid(scenario({**start, "on": "host"}, targets=["esp32"]), "no target runs")
+
     def test_steps_with_their_own_checks_cannot_be_bypassed(self) -> None:
         self.assert_invalid(scenario({"do": "send", "iface": "SYS", "data": {"request": {"cmd": "SYS_REQ_CMD_RESTART"}}}), "use restart")
         self.assert_invalid(scenario({"do": "send", "iface": "GPIO", "data": {"config": {}}}), "use gpio_configure")
@@ -98,6 +148,8 @@ class ValueTests(unittest.TestCase):
         self.assertTrue(runner.matches(b"\xc0\x00\x02\x01", {"ip": "192.0.2.1"}))
         self.assertTrue(runner.matches(b"hello", "hello"))
         self.assertTrue(runner.matches(b"hello", {"size": 5, "match": "^he"}))
+        for expected in ({"hex": "00"}, {"ip": "192.0.2.1"}, {"min": 1}, {"size": 1}):
+            self.assertFalse(runner.matches("x" if "min" in expected else 1, expected), expected)
 
 
 class RunnerTests(ControlCase):
@@ -107,8 +159,10 @@ class RunnerTests(ControlCase):
         self.operations: list[str] = []
         self.operate_result = {"result": "pass", "reasons": [], "bundle": "x"}
         self.change(autonomy={"operations": ["flash", "gpio", "reset"]})
+        self.profiles: list[str] = []
         self.services = SimpleNamespace(
             protocol=PROTOCOL, known=[], build_reasons=lambda target: [], build=self.build, operate=self.operate,
+            program_reasons=lambda target: [],
             repository=lambda: {"path": "p", "commit": "c", "dirty": False}, wifi=lambda: None,
         )
         if not HAS_IDENTITY:
@@ -124,14 +178,16 @@ class RunnerTests(ControlCase):
         path.write_text(json.dumps(manifest), encoding="utf-8")
         return manifest
 
-    def operate(self, operation: str, device_id: str, owner: str, manifest: Path) -> dict:
+    def operate(self, operation: str, device_id: str, owner: str, profile: str, manifest: Path) -> dict:
         self.operations.append(operation)
+        self.profiles.append(profile)
         return self.operate_result
 
-    def play(self, *steps: dict, **values) -> dict:
+    def play(self, *steps: dict, options: runner.Options | None = None, **values) -> dict:
         value = scenario({"do": "build"}, {"do": "deploy"}, *steps, **values)
         runner.validate(value, "sample", PROTOCOL)
-        return runner.run_scenario({**value, "sha256": "0"}, runner.Options("esp32", "board", "me"), self.services)
+        options = options or runner.Options("esp32", "board", "me")
+        return runner.run_scenario({**value, "sha256": "0"}, options, self.services)
 
     def leases(self) -> dict:
         return lab.load_state(self.state)["leases"]
@@ -144,6 +200,81 @@ class RunnerTests(ControlCase):
         self.assertTrue((Path(result["bundle"]) / "summary.json").is_file())
         # The session had this lease before, so it keeps it.
         self.assertIn("board", self.leases())
+
+    def test_programming_uses_the_selected_serial_profile(self) -> None:
+        serial = {"serial": {"port": "PORT1", "baud": 115200}}
+        self.change(profiles={"lab": serial})
+        self.assert_blocked(self.play(CONFIGURE), "no saved serial profile runtime")
+        for transport, profile in (("uart", "lab"), ("http", "api")):
+            options = runner.Options("esp32", "board", "me", transport=transport, profile=profile)
+            if transport == "http":
+                self.assert_blocked(self.play(CONFIGURE, options=options), "no saved serial profile runtime")
+                self.change(profiles={"runtime": serial})
+                self.firmware.kind = "http"
+            self.profiles.clear()
+            if transport == "uart" or HAS_IDENTITY:
+                self.assertEqual(self.play(CONFIGURE, options=options)["result"], "pass")
+                self.assertEqual(set(self.profiles), {"lab" if transport == "uart" else "runtime"})
+
+    def test_missing_programmer_is_blocked_before_the_build(self) -> None:
+        self.services.program_reasons = lambda target: ["esptool was not found"]
+        self.assert_blocked(self.play(CONFIGURE), "esptool was not found")
+        self.assertEqual(self.operations, [])
+
+    def test_a_withdrawn_grant_stops_the_next_change(self) -> None:
+        real = runner.ciot_control.configure
+
+        def configure(*args) -> None:
+            real(*args)
+            self.change(safe_gpio_pins=[5])
+
+        with mock.patch.object(runner.ciot_control, "configure", side_effect=configure):
+            result = self.play(CONFIGURE, SET_HIGH, cleanup=[CONFIGURE])
+        self.assertEqual(result["result"], "blocked", result)
+        self.assertEqual([step["result"] for step in result["steps"]], ["pass", "pass", "pass", "blocked", "blocked"])
+        self.assertEqual(sum(item.WhichOneof("type") == "gpio" for item in self.firmware.requests), 1)
+
+    def test_cleanup_runs_after_the_connection_was_lost(self) -> None:
+        self.change(autonomy={"operations": ["flash", "gpio", "reset"]})
+        results = iter(["pass", "fail", "pass"])
+        self.services.operate = lambda operation, *_: {"result": next(results), "reasons": ["lost"], "bundle": ""}
+        fixture = {"id": "f1", "url": "http://x", "bind": "x", "port": 1, "files": {}, "events_file": str(self.state) + ".none"}
+        start = {"do": "fixture_start", "id": "peer", "kind": "http"}
+        late = {"do": "fixture_start", "id": "late", "kind": "http"}
+        cleanup = [CONFIGURE, {"do": "fixture_set", "id": "late", "online": True}, {"do": "fixture_set", "id": "peer", "online": True}]
+        options = runner.Options("esp32", "board", "me", bind="192.0.2.9")
+        with mock.patch.object(ciot_fixtures, "start", return_value=fixture), mock.patch.object(
+            ciot_fixtures, "stop"
+        ) as stop, mock.patch.object(ciot_fixtures, "change") as change:
+            result = self.play(start, {"do": "reset"}, late, CONFIGURE, cleanup=cleanup, options=options)
+        self.assertEqual(result["result"], "fail", result)
+        self.assertEqual([step["result"] for step in result["steps"]][-3:], ["blocked", "blocked", "pass"])
+        change.assert_called_once()
+        stop.assert_called_once_with("f1", "me")
+
+    def test_step_that_ends_too_late_does_not_pass(self) -> None:
+        result = self.play(CONFIGURE, {"do": "wait", "seconds": 60}, timeout_seconds=2)
+        self.assertEqual(result["result"], "fail", result)
+        self.assertIn("ended during this step", " ".join(result["reasons"]))
+
+    def test_unavailable_lock_is_blocked(self) -> None:
+        with mock.patch.object(lab, "state_lock", side_effect=OSError("the lock is held")):
+            self.assert_blocked(self.play(CONFIGURE), "the lock is held")
+
+    def test_waiting_for_a_build_does_not_hide_a_boot_loop(self) -> None:
+        self.assertEqual(self.boots({"do": "check_build", "within": 1}), self.boots())
+
+    def boots(self, *steps: dict) -> int:
+        seen = []
+        finish = runner.Run.finish
+
+        def record(run, *args):
+            seen.append(run.recorder.requested_boots)
+            return finish(run, *args)
+
+        with mock.patch.object(runner.Run, "finish", record):
+            self.play(CONFIGURE, *steps)
+        return seen[0]
 
     def test_new_lease_is_released(self) -> None:
         state = lab.load_state(self.state)

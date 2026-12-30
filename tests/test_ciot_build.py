@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -227,6 +228,17 @@ class FirmwareBuildTests(BuildTestCase):
         self.assertEqual(self.build("esp32", self.tools)["result"], "blocked")
         self.tools["esp_idf"][0].update(activation_script="", python=str(self.root / "missing"))
         self.assertEqual(self.build("esp32", self.tools)["result"], "blocked")
+
+    def test_activation_that_hangs_ends_with_the_deadline(self) -> None:
+        script = self.write("activate.ps1" if os.name == "nt" else "activate.sh", "sleep 60\n")
+        self.tools["esp_idf"][0]["activation_script"] = str(script)
+        started = time.monotonic()
+        manifest = ciot_build.build(
+            "esp32", ciot_build.DEFAULT_PROJECTS["esp32"], None, self.tools, self.repository, 2.0
+        )
+        self.assertEqual(manifest["result"], "blocked")
+        self.assertIn("time that was left", manifest["reasons"][0])
+        self.assertLess(time.monotonic() - started, 30)
 
     def test_paths_outside_the_checkout_are_refused(self) -> None:
         (self.root / "elsewhere").mkdir()

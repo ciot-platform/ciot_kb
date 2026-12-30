@@ -263,13 +263,24 @@ class Builder:
         else:
             command = ["bash", script, "-e"]
         try:
-            result = subprocess.run(
-                command, env=self.environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            process = subprocess.Popen(
+                command, env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, start_new_session=os.name != "nt",
             )
         except OSError as error:
             raise BuildBlocked(f"the ESP-IDF environment could not be loaded: {error}") from error
-        values = dict(line.split("=", 1) for line in result.stdout.splitlines() if re.match(r"[A-Z_]+=", line))
-        if result.returncode or not values.get("PATH"):
+        with process:
+            try:
+                left = None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+                output = process.communicate(timeout=left)[0]
+            except subprocess.TimeoutExpired:
+                kill_tree(process)
+                raise BuildBlocked("the ESP-IDF environment did not load in the time that was left") from None
+            except BaseException:
+                kill_tree(process)
+                raise
+        values = dict(line.split("=", 1) for line in output.splitlines() if re.match(r"[A-Z_]+=", line))
+        if process.returncode or not values.get("PATH"):
             raise BuildBlocked(f"the ESP-IDF environment could not be loaded from {script}")
         values.pop("SYSTEM_PATH", None)
         values["PATH"] = values["PATH"] + os.pathsep + self.environment.get("PATH", "")

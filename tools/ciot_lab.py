@@ -603,15 +603,20 @@ def scenario_services(source: Path, protocol: Any) -> Services:
     def repository() -> dict[str, Any]:
         return find_repo("ciot_c")
 
-    def program(operation: str, device_id: str, owner: str, manifest: Path) -> dict[str, Any]:
+    def program(operation: str, device_id: str, owner: str, profile: str, manifest: Path) -> dict[str, Any]:
         options = {"manifest_path": manifest} if operation == "flash" else {}
-        return operate(operation, device_id, owner, "runtime", tools, known, **options)
+        return operate(operation, device_id, owner, profile, tools, known, **options)
+
+    def program_reasons(target: str) -> list[str]:
+        name = "esptool" if target in ESP_TARGETS else "nrfjprog"
+        return [] if tools[name] else [f"{name} was not found"]
 
     return Services(
         protocol=protocol,
         known=known,
         build=lambda target, project, seconds: build(target, project, None, context.tools, repository, seconds),
         build_reasons=lambda target: build_reasons(target, context),
+        program_reasons=program_reasons,
         operate=program,
         repository=repository,
         wifi=lambda: fixtures.wifi_credentials(source),

@@ -597,22 +597,26 @@ def start(kind: str, owner: str, bind: str, port: int, seconds: float, files: li
             creationflags=flags,
             start_new_session=os.name != "nt",
         )
-    assert process.stdin is not None
-    process.stdin.write(json.dumps(config).encode())
-    process.stdin.close()
-    deadline = time.monotonic() + START_SECONDS
-    while not (folder / "fixture.json").exists():
-        if process.poll() is not None or time.monotonic() > deadline:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            lines = (folder / "server.log").read_text(encoding="utf-8", errors="replace").splitlines()
-            shutil.rmtree(folder, ignore_errors=True)
-            raise FixtureError(lines[-1] if lines else "the fixture did not start in time")
-        time.sleep(0.05)
+    try:
+        assert process.stdin is not None
+        process.stdin.write(json.dumps(config).encode())
+        process.stdin.close()
+        deadline = time.monotonic() + START_SECONDS
+        while not (folder / "fixture.json").exists():
+            if process.poll() is not None or time.monotonic() > deadline:
+                lines = (folder / "server.log").read_text(encoding="utf-8", errors="replace").splitlines()
+                raise FixtureError(lines[-1] if lines else "the fixture did not start in time")
+            time.sleep(0.05)
+        started = describe(read_record(fixture_id))
+    except BaseException:
+        # An interruption counts too: nobody else knows this process yet.
+        process.kill()
+        process.wait()
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     # The fixture outlives this command on purpose.
     process.returncode = 0
-    return describe(read_record(fixture_id))
+    return started
 
 
 def read_record(fixture_id: str) -> dict[str, Any]:
