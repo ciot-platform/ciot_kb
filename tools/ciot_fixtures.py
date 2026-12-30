@@ -35,7 +35,7 @@ START_SECONDS = 15
 MAX_BODY = 1024 * 1024
 MAX_PACKET = 256 * 1024
 MAX_EVENTS = 10000
-FAULTS = {"http": {"delay", "status", "truncate", "drop", "count"}, "mqtt": {"mute"}}
+FAULTS = {"http": {"delay", "status", "truncate", "drop", "count"}, "mqtt": {"mute", "hold"}}
 USERNAME, PASSWORD = "CIOT_TEST_MQTT_USERNAME", "CIOT_TEST_MQTT_PASSWORD"
 
 
@@ -64,6 +64,7 @@ class Server(socketserver.ThreadingTCPServer):
     def __init__(self, address: tuple[str, int], handler: Any, service: Any) -> None:
         self.service = service
         self.connections: set[Any] = set()
+        self.closed = False
         super().__init__(address, handler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -80,6 +81,7 @@ class Server(socketserver.ThreadingTCPServer):
             super().handle_error(request, client_address)
 
     def close(self) -> None:
+        self.closed = True
         self.shutdown()
         self.server_close()
         for connection in list(self.connections):
@@ -252,6 +254,8 @@ class MqttHandler(socketserver.BaseRequestHandler):
         self.will: tuple[str, bytes, int, bool] | None = None
         self.accepted = False
         self.clean = False
+        self.closed_by = "client"
+        self.replaced = False
         self._send_lock = threading.Lock()
         self._packet_id = 0
         self._received: set[int] = set()
@@ -265,16 +269,34 @@ class MqttHandler(socketserver.BaseRequestHandler):
             while self.packet(*self.read_packet()):
                 pass
             self.clean = True
+            self.hold()
+            self.closed_by = "broker"
         except (ValueError, IndexError) as error:
+            self.closed_by = "broker"
             self.service.record("protocol_error", client_id=self.client_id, reason=str(error))
+        except TimeoutError:
+            self.closed_by = "broker"
         except OSError:
             pass
+
+    def hold(self) -> None:
+        """After the goodbye, leave the connection open until the fault ends or the client closes it."""
+        self.service.remove(self)
+        self.request.settimeout(0.1)
+        # Windows does not wake a waiting recv() when this side shuts the connection down.
+        while self.service.faults.get("hold") and not self.server.closed:  # type: ignore[attr-defined]
+            try:
+                if not self.request.recv(4096):
+                    raise ConnectionError("closed by the client")
+            except TimeoutError:
+                pass
 
     def finish(self) -> None:
         if not self.accepted:
             return
         self.service.remove(self)
-        self.service.record("disconnect", client_id=self.client_id, clean=self.clean)
+        closed_by = "broker" if self.replaced or self.server.closed else self.closed_by  # type: ignore[attr-defined]
+        self.service.record("disconnect", client_id=self.client_id, clean=self.clean, closed_by=closed_by)
         if self.will is not None and not self.clean:
             self.service.route(*self.will)
 
@@ -450,6 +472,7 @@ class MqttService(Service):
             previous = self._clients.get(client.client_id)
             self._clients[client.client_id] = client
         if previous is not None:
+            previous.replaced = True
             try:
                 previous.request.shutdown(socket.SHUT_RDWR)
             except OSError:

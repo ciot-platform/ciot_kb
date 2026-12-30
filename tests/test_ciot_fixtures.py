@@ -264,6 +264,35 @@ class MqttTests(FixtureCase):
         with self.assertRaises(Empty):
             late.states.get(timeout=1)
 
+    def test_held_connection_stays_open_after_the_goodbye(self) -> None:
+        def ends() -> list[tuple]:
+            return [(event["client_id"], event["clean"], event["closed_by"]) for event in self.events(item) if event["event"] == "disconnect"]
+
+        def connect(name: bytes) -> socket.socket:
+            connection = socket.create_connection((item["bind"], item["port"]), timeout=5)
+            self.addCleanup(connection.close)
+            connection.sendall(b"\x10" + bytes([12 + len(name)]) + b"\x00\x04MQTT\x04\x02\x00\x3c" + bytes([0, len(name)]) + name)
+            self.assertEqual(connection.recv(10), b"\x20\x02\x00\x00")
+            return connection
+
+        item = self.start("mqtt")
+        first, second = connect(b"first"), connect(b"second")
+        self.lab("set", "--id", item["id"], "--owner", "me", "--fault", "hold")
+        for connection in (first, second):
+            connection.sendall(b"\xe0\x00")
+        first.settimeout(0.5)
+        with self.assertRaises(TimeoutError):
+            first.recv(10)
+        self.assertEqual(ends(), [])
+        second.close()
+        time.sleep(0.5)
+        self.assertEqual(ends(), [("second", True, "client")])
+        first.settimeout(5)
+        self.lab("set", "--id", item["id"], "--owner", "me", "--pause")
+        self.assertEqual(first.recv(10), b"")
+        time.sleep(0.2)
+        self.assertEqual(ends()[1:], [("first", True, "broker")])
+
     def test_last_will_is_sent_only_after_an_unclean_end(self) -> None:
         item = self.start("mqtt")
         watcher = self.client(item, "watcher")

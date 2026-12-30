@@ -1,7 +1,9 @@
 import json
 import sys
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -13,6 +15,7 @@ import ciot_build  # noqa: E402
 import ciot_fixtures  # noqa: E402
 import ciot_scenario as runner  # noqa: E402
 import local_state as lab  # noqa: E402
+from ciot_client import HttpTransport  # noqa: E402
 from test_ciot_control import HAS_IDENTITY, PROTOCOL, ControlCase, Firmware  # noqa: E402
 
 BUILD_ID = "12345678-aaaa"
@@ -151,6 +154,58 @@ class ValueTests(unittest.TestCase):
         self.assertTrue(runner.matches(b"hello", {"size": 5, "match": "^he"}))
         for expected in ({"hex": "00"}, {"ip": "192.0.2.1"}, {"min": 1}, {"size": 1}):
             self.assertFalse(runner.matches("x" if "min" in expected else 1, expected), expected)
+
+
+class BurstTests(unittest.TestCase):
+    def burst(self, answers: list[str], **limits) -> dict:
+        """Run the step against a server that gives each request the next answer."""
+        queue = list(answers)
+        lock = threading.Lock()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                request = PROTOCOL.Msg.FromString(self.rfile.read(int(self.headers["Content-Length"])))
+                with lock:
+                    kind = queue.pop()
+                self.send_response(200 if kind in ("ok", "other") else 503)
+                if kind == "busy":
+                    self.send_header("Retry-After", "1")
+                self.end_headers()
+                if kind in ("ok", "other"):
+                    self.wfile.write(PROTOCOL.Msg(id=request.id + (kind == "other")).SerializeToString())
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        class Server(ThreadingHTTPServer):
+            request_queue_size = 32
+
+        server = Server(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        session = SimpleNamespace(
+            client=SimpleNamespace(transport=HttpTransport(f"http://127.0.0.1:{server.server_port}/")),
+            ids={PROTOCOL.IfaceType.Value("IFACE_TYPE_SYS"): 1},
+        )
+        fake = SimpleNamespace(current=lambda: session, protocol=PROTOCOL)
+        details: dict = {}
+        step = {"iface": "SYS", "data": "info", "count": len(answers), **limits}
+        runner.Runner.do_burst(fake, step, details)
+        return details["answers"]
+
+    def test_every_answer_must_belong_to_its_request(self) -> None:
+        self.assertEqual(self.burst(["ok", "ok", "busy"], min_ok=1, min_busy=1), {"busy": 1, "ok": 2})
+        with self.assertRaisesRegex(runner.Failed, "answer to request"):
+            self.burst(["ok", "other"])
+        with self.assertRaisesRegex(runner.Failed, "without Retry-After"):
+            self.burst(["ok", "bare"])
+        with self.assertRaisesRegex(runner.Failed, "answers were ok"):
+            self.burst(["busy", "busy"], min_ok=1)
+
+    def test_requests_that_did_not_collide_prove_nothing(self) -> None:
+        with self.assertRaisesRegex(runner.Refused, "did not collide"):
+            self.burst(["ok", "ok"], min_busy=1)
 
 
 class RunnerTests(ControlCase):

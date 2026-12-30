@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "name": "ethernet-static",
+  "suite": "ethernet",
+  "covers": "Ethernet uses a static address and DNS server, reports them, and reaches a server on the network by address and by name; DHCP works again after it.",
+  "targets": ["esp32"],
+  "transport": "uart",
+  "timeout_seconds": 1800,
+  "known_issues": [
+    {"issue": "ciot-platform/ciot_c#134", "targets": ["esp32"], "effect": "A static address with the DNS server 0.0.0.0 leaves Ethernet stopped."}
+  ],
+  "inputs": {
+    "eth_ip": "Free static IPv4 address for a board with an Ethernet PHY on the default CIOT pins.",
+    "eth_gateway_ip": "Gateway of the test network.",
+    "eth_mask_ip": "Network mask of the test network.",
+    "eth_dns_ip": "DNS server to configure. Use one that DHCP does not give, so that the name is not resolved by another server.",
+    "eth_server": "Host name that this DNS server resolves to the address given with --bind."
+  },
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "fixture_start", "id": "peer", "kind": "http"},
+    {"do": "send", "iface": "ETH", "seconds": 15, "data": {"config": {"dhcp": "TCP_DHCP_CFG_DISABLED", "ip": {"ip": "${inputs.eth_ip}"}, "gateway": {"ip": "${inputs.eth_gateway_ip}"}, "mask": {"ip": "${inputs.eth_mask_ip}"}, "dns": {"ip": "${inputs.eth_dns_ip}"}}}},
+    {"do": "read", "iface": "ETH", "data": "status", "within": 20, "expect": {"status.state": "TCP_STATE_CONNECTED"}},
+    {"do": "read", "iface": "ETH", "data": "info", "within": 5, "expect": {"info.ip": {"ip": "${inputs.eth_ip}"}}},
+    {"do": "read", "iface": "ETH", "data": "config", "expect": {"config.dns": {"ip": "${inputs.eth_dns_ip}"}}},
+    {"do": "send", "iface": "HTTP_CLIENT", "seconds": 10, "data": {"request": {"send": {"config": {"url": "${peer.url}/static", "method": "HTTP_METHOD_GET", "timeout": 5000}}}}},
+    {"do": "fixture_events", "id": "peer", "event": "request", "where": {"path": "/static"}, "min": 1, "within": 5},
+    {"do": "send", "iface": "HTTP_CLIENT", "seconds": 10, "data": {"request": {"send": {"config": {"url": "http://${inputs.eth_server}:${peer.port}/name", "method": "HTTP_METHOD_GET", "timeout": 5000}}}}},
+    {"do": "fixture_events", "id": "peer", "event": "request", "where": {"path": "/name"}, "min": 1, "within": 10, "note": "Only the configured DNS server knows the name."},
+    {"do": "send", "iface": "ETH", "seconds": 15, "data": {"config": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}},
+    {"do": "read", "iface": "ETH", "data": "status", "within": 30, "expect": {"status.state": "TCP_STATE_CONNECTED"}}
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "name": "mqtt-reconfigure",
+  "suite": "mqtt",
+  "covers": "A connected MQTT client that is moved to another broker stays connected there and answers requests.",
+  "known_issues": [
+    {"issue": "ciot-platform/ciot_c#132", "targets": ["esp32", "esp32s3"], "effect": "The client sometimes stays stopped after a new configuration."},
+    {"issue": "ciot-platform/ciot_c#166", "targets": ["windows", "linux", "wsl"], "effect": "The client is reported as disconnected when the old connection closes after the new one is up."}
+  ],
+  "targets": ["windows", "linux", "wsl", "esp32", "esp32s3"],
+  "timeout_seconds": 1800,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "send", "on": "board", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}},
+    {"do": "read", "on": "board", "iface": "WIFI", "data": "status", "within": 30, "expect": {"status.tcp.state": "TCP_STATE_CONNECTED"}},
+    {"do": "fixture_start", "id": "broker", "kind": "mqtt"},
+    {"do": "fixture_start", "id": "second", "kind": "mqtt"},
+    {"do": "send", "iface": "MQTT_CLIENT", "data": {"config": {"client_id": "a-${run}", "url": "${broker.url}", "topics": {"pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}}}},
+    {"do": "read", "iface": "MQTT_CLIENT", "data": "status", "within": 15, "expect": {"status.state": "MQTT_CLIENT_STATE_CONNECTED"}},
+    {"do": "fixture_set", "id": "broker", "faults": {"hold": true}, "note": "The first broker does not close the connection after the goodbye."},
+    {"do": "send", "iface": "MQTT_CLIENT", "data": {"config": {"client_id": "b-${run}", "url": "${second.url}", "topics": {"pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}}}},
+    {"do": "fixture_events", "id": "second", "event": "connect", "where": {"client_id": "b-${run}"}, "min": 1, "within": 15},
+    {"do": "read", "iface": "MQTT_CLIENT", "data": "status", "within": 5, "expect": {"status.state": "MQTT_CLIENT_STATE_CONNECTED"}},
+    {"do": "fixture_events", "id": "broker", "event": "disconnect", "where": {"closed_by": "broker"}, "max": 0, "within": 0.1, "note": "The old connection is still open, unless the client closed it."},
+    {"do": "fixture_set", "id": "broker", "online": false},
+    {"do": "fixture_events", "id": "broker", "event": "disconnect", "where": {"client_id": "a-${run}"}, "min": 1, "within": 5, "note": "The old connection closes after the new one is up."},
+    {"do": "wait", "seconds": 2},
+    {"do": "read", "iface": "MQTT_CLIENT", "data": "status", "within": 5, "expect": {"status.state": "MQTT_CLIENT_STATE_CONNECTED"}},
+    {"do": "read", "iface": "SYS", "data": "info", "via": {"fixture": "second", "pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}}
+  ]
+}
