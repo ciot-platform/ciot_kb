@@ -25,18 +25,18 @@ python tools/ciot_lab.py monitor --device <id> --owner <owner> --seconds 30
 | `blocked` | 5 | The program or port was not available, the device check refused the session, the connection was lost, or the board sent nothing |
 | `fail` | 6 | A fault or boot loop was seen, an expected line is missing, or the program ended with an error |
 
-A program that is still running at the end is stopped, which is not a failure. A fault seen before a lost connection is still a `fail`.
+A program that is still running at the end is stopped, which is not a failure. Its child processes are ended too, also when the program finished first. A fault seen before a lost connection is still a `fail`.
 
-Reported faults are `panic`, `watchdog`, `brownout`, and `sanitizer`, each with the log lines around it. Three or more starts during one run are a boot loop. Starts are recognized from the ESP boot ROM text, so a restarting nRF52 is not detected.
+Reported faults are `panic`, `watchdog`, `brownout`, and `sanitizer`, each with the log lines around it. Three or more starts during one run are a boot loop, reported with the lines before the last three starts. Starts are recognized from the ESP boot ROM text, so a restarting nRF52 is not detected.
 
 ## Bundle
 
-Each run has its own folder in `runs`, next to the local state file and outside Git:
+Each run has its own folder in `runs`, next to the local state file and outside Git. A run that was refused has one too, with the reason:
 
 | File | Content |
 |---|---|
 | `summary.json` | The printed result: reasons, faults, times, and program source or device identity |
-| `output.log` | Redacted output, limited to 5 MB. Later output is still searched for faults. |
+| `output.log` | Redacted output, limited to 5 MB. Later output is still searched for faults. Lines that arrive in pieces longer than 8 KB are searched but not written. |
 | `messages.jsonl` | CIOT messages that the board sent on the same port, redacted |
 | `build.json` | Copy of the build manifest, for host programs and for `flash` and `recover` |
 | `work/` | Working directory of the host program |

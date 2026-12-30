@@ -19,7 +19,7 @@ python tools/ciot_lab.py gpio read --host
 | `--pin` | Pin number and setting. Can be repeated, up to 16 pins. |
 | `--blink-ms` | Blink interval for `gpio configure` |
 
-`gpio configure` and `gpio set` need the `gpio` grant, a lease, and only safe pins. `restart` needs the `reset` grant and a lease. `gpio read` is read-only. Everything is checked before the connection is opened.
+`gpio configure` and `gpio set` need the `gpio` grant, a lease, and only safe pins. `restart` needs the `reset` grant and a lease, and is refused for host targets, registered or not. `gpio read` is read-only. Everything is checked under the device lock before the connection is opened, and the lease is extended to cover a change.
 
 ## Evidence
 
@@ -52,4 +52,4 @@ Host programs are refused: they start a new process that the session does not co
 
 ## Identity
 
-Over UART, the USB identity of the port is checked. Over HTTP, an address can move to another board, so the `device_id` reported by the firmware must match the `hardware_id` recorded by `flash` or `reset`. This is only possible with ESP boards and with firmware that reports `device_id`.
+Over UART, the USB identity of the port is checked. Over HTTP, an address can move to another board, so the `device_id` reported by the firmware must match the `hardware_id` recorded by `flash` or `reset`. Without both values, the command is refused. A registered host has no such number; it must report Windows or Linux as its hardware.
