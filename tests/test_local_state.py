@@ -371,6 +371,26 @@ class LocalStateTests(unittest.TestCase):
             )
             self.assertEqual(self.check(state_path, "flash").returncode, 4)
 
+    def test_board_that_needs_a_person_is_blocked_until_confirmed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            self.add_device(state_path, "bench-a", "esp32")
+            state = self.read_state(state_path)
+            state["devices"]["bench-a"].update(needs_human={"reason": "recovery failed", "at": 1}, hardware_id="mac-1")
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            self.add_device(state_path, "bench-a", "esp32", "--replace")
+            blocked = self.check(state_path, "read")
+            clear = ["clear-needs-human", "--id", "bench-a"]
+            self.assertEqual(self.run_tool(state_path, *clear).returncode, 4)
+            self.assertEqual(self.check(state_path, "read").returncode, 4)
+            self.assertEqual(self.run_tool(state_path, *clear, "--confirm").returncode, 0)
+            self.assertEqual(self.check(state_path, "read").returncode, 0)
+            self.assertEqual(self.read_state(state_path)["devices"]["bench-a"]["hardware_id"], "mac-1")
+            self.add_device(state_path, "bench-a", "esp32s3", "--replace")
+            self.assertNotIn("hardware_id", self.read_state(state_path)["devices"]["bench-a"])
+        self.assertEqual(blocked.returncode, 4)
+        self.assertIn("recovery failed", blocked.stderr)
+
     def test_irreversible_operations_are_always_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"

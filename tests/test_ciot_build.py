@@ -123,7 +123,7 @@ class FirmwareBuildTests(BuildTestCase):
         self.tools = {"esp_idf": [idf]}
         self.commands = []
 
-    def fake_idf(self, chip, files=("bootloader.bin", "app.bin", "app.elf"), edit=None):
+    def fake_idf(self, chip, files=("bootloader.bin", "app.bin", "app.elf"), generated="", edit=None):
         def run(builder, _step, command, cwd=None):
             if edit:
                 self.write(edit, "changed while building")
@@ -138,6 +138,8 @@ class FirmwareBuildTests(BuildTestCase):
             }
             (builder.build / "flasher_args.json").write_text(json.dumps(flasher), encoding="utf-8")
             (builder.build / "project_description.json").write_text('{"app_elf": "app.elf"}', encoding="utf-8")
+            with (builder.output / "sdkconfig").open("a", encoding="utf-8") as stream:
+                stream.write(generated)
             return ""
 
         return mock.patch.object(ciot_build.Builder, "run", run)
@@ -171,6 +173,15 @@ class FirmwareBuildTests(BuildTestCase):
         self.assertTrue(manifest["configuration"]["derived_for_target"])
         defaults = Path(manifest["log"]).with_name("sdkconfig.defaults")
         self.assertEqual(defaults.read_text(encoding="utf-8"), "CONFIG_KEEP=y\n")
+
+    def test_options_that_change_efuses_are_named(self) -> None:
+        generated = "# CONFIG_SECURE_BOOT is not set\nCONFIG_SECURE_BOOT_V2_RSA_SUPPORTED=y\n"
+        with self.fake_idf("esp32", generated=generated):
+            self.assertEqual(self.build("esp32", self.tools)["configuration"]["irreversible"], [])
+        generated = "CONFIG_SECURE_BOOT=y\nCONFIG_SECURE_FLASH_ENC_ENABLED=y\n"
+        with self.fake_idf("esp32", generated=generated):
+            manifest = self.build("esp32", self.tools)
+        self.assertEqual(manifest["configuration"]["irreversible"], ["SECURE_BOOT", "SECURE_FLASH_ENC_ENABLED"])
 
     def test_project_defaults_win_over_a_generated_sdkconfig(self) -> None:
         self.write("examples/testbench/esp32/sdkconfig.defaults", "CONFIG_KEEP=y\n")
