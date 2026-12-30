@@ -57,6 +57,9 @@ def output_name(target: str, project: str, sdkconfig: str | None) -> str:
         parts.append(project)
     if sdkconfig:
         parts.append(sdkconfig)
+    if len(parts) > 1:
+        # Different names can be equal after the replacement below.
+        parts.append(hashlib.sha256("\0".join(parts).encode()).hexdigest()[:8])
     return "-".join(re.sub(r"[^a-z0-9]+", "-", part.lower()).strip("-") for part in parts)
 
 
@@ -71,6 +74,42 @@ def firmware_version(source: Path) -> str:
     text = (source / "include" / "ciot.h").read_text(encoding="utf-8", errors="replace")
     match = re.search(r"^#define\s+CIOT_VER\s+([\d,\s]+?)\s*$", text, re.MULTILINE)
     return ".".join(part.strip() for part in match.group(1).split(",")) if match else ""
+
+
+def inputs_sha256(source: Path, configurations: list[Path]) -> str:
+    """Identify the content of the checkout: a commit and a dirty flag do not tell two dirty trees apart."""
+    # Git can ignore the settings files.
+    digest = hashlib.sha256()
+    for path in (source / WIFI_SETTINGS, *configurations):
+        digest.update(f"{sha256(path) if path.is_file() else ''}\0".encode())
+    hash_checkout(source, digest)
+    return digest.hexdigest()
+
+
+def hash_checkout(root: Path, digest: Any) -> None:
+    """Hash the commit and the files that differ from it. Reading every file takes too long."""
+    outputs = []
+    for command in (["rev-parse", "--verify", "-q", "HEAD"], ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"]):
+        try:
+            result = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(root), *command],
+                stdin=subprocess.DEVNULL, capture_output=True, check=False,
+            )
+        except OSError as error:
+            raise BuildBlocked(f"git could not describe the source: {error}") from error
+        outputs.append(result.stdout)
+    if result.returncode:
+        raise BuildBlocked("git could not list the changed source files")
+    digest.update(outputs[0])
+    for entry in outputs[1].split(b"\0"):
+        path = root / os.fsdecode(entry[3:])
+        if not entry:
+            continue
+        digest.update(entry + b"\0")
+        if path.is_file():
+            digest.update(sha256(path).encode())
+        elif (path / ".git").exists():
+            hash_checkout(path, digest)
 
 
 def local_secrets(source: Path) -> list[str]:
@@ -132,6 +171,8 @@ class Builder:
 
     def host(self) -> list[dict[str, Any]]:
         tools = self.tools
+        # With IDF_PATH set, the ciot_c examples configure themselves as ESP-IDF projects.
+        self.environment.pop("IDF_PATH", None)
         self.toolchain = {name: tools[name] for name in ("cmake", "c_compiler", "make", "ninja") if tools[name]["path"]}
         self.configuration["build_type"] = "Debug"
         if tools["make"]["path"]:
@@ -288,23 +329,25 @@ def build(
             shutil.rmtree(output)
         output.mkdir(parents=True)
         builder = Builder(target, source, project_path, config_path, output, tools)
+        configurations = [config_path or project_path / "sdkconfig"]
         started = time.time()
-        result, reasons, artifacts = "pass", [], []
+        result, reasons, artifacts, inputs = "pass", [], [], ""
         try:
+            inputs = inputs_sha256(source, configurations)
             artifacts = builder.execute()
+            if repository() != before or inputs_sha256(source, configurations) != inputs:
+                raise BuildFailed("the ciot_c checkout changed during the build, so the image has no known source")
         except BuildFailed as error:
             result, reasons = "fail", [str(error)]
         except BuildBlocked as error:
             result, reasons = "blocked", [str(error)]
-        if result == "pass" and repository() != before:
-            result, reasons = "fail", ["the ciot_c checkout changed during the build, so the image has no known source"]
         manifest = {
             "schema": 1,
             "result": result,
             "reasons": [builder.clean(reason) for reason in reasons],
             "target": target,
             "project": project,
-            "source": {**before, "version": firmware_version(source)},
+            "source": {**before, "version": firmware_version(source), "inputs_sha256": inputs},
             "configuration": builder.configuration,
             "toolchain": builder.toolchain,
             "artifacts": artifacts,

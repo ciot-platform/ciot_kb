@@ -20,7 +20,7 @@ python tools/ciot_lab.py build --target esp32
 | `blocked` | 5 | A toolchain is missing or could not be started. Nothing is known about the source. |
 | `fail` | 6 | The build or the host tests failed, an artifact is missing, or the checkout changed during the build |
 
-The output is the manifest: source commit and dirty state, configuration, toolchain versions, artifacts with SHA-256, and test totals. ESP32 images include their flash offsets. A build with `dirty` set to `true` cannot be reproduced from the commit alone.
+The output is the manifest: source commit and dirty state, configuration, toolchain versions, artifacts with SHA-256, and test totals. ESP32 images include their flash offsets. A build with `dirty` set to `true` cannot be reproduced from the commit alone. `inputs_sha256` identifies the content of the source files and the configuration, and the build fails when that content changes before it ends.
 
 ## Files
 
