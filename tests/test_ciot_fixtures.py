@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -105,6 +106,16 @@ class LifecycleTests(FixtureCase):
         self.assertEqual(self.lab("start", "http", "--owner", "me", "--bind", "0.0.0.0")[0], 5)
         self.assertEqual(list(fixtures.fixtures_path().iterdir()), [])
 
+    def test_invalid_arguments_give_a_blocked_result(self) -> None:
+        for arguments in (
+            ("start", "http", "--owner", "me", "--bind", "nowhere"),
+            ("start", "http", "--owner", "not valid!"),
+            ("set", "--id", "http-1", "--owner", "me"),
+        ):
+            with self.subTest(arguments):
+                code, result = self.lab(*arguments)
+                self.assertEqual((code, result["result"]), (5, "blocked"))
+
     def test_wifi_credentials_come_from_the_untracked_file(self) -> None:
         self.assertIsNone(fixtures.wifi_credentials(self.root))
         path = self.root / WIFI_SETTINGS
@@ -157,7 +168,7 @@ class HttpTests(FixtureCase):
         content = image.read_bytes()
         image.write_bytes(b"new build")
         details = item["files"]["app image.bin"]
-        self.assertEqual(details["bytes"], len(content))
+        self.assertEqual((details["bytes"], details["sha256"]), (len(content), hashlib.sha256(content).hexdigest()))
         path = details["url"].removeprefix(item["url"])
         self.assertEqual(self.request(item, "GET", path, b""), (200, content))
         self.assertEqual(self.request(item, "GET", "/files/../state.json", b"")[0], 404)
@@ -232,6 +243,10 @@ class MqttTests(FixtureCase):
         message = client.publish("lab/one", b"x", 1)
         message.wait_for_publish(1)
         self.assertFalse(message.is_published())
+        # New clients get no answer either, and no last will is delivered.
+        late = self.client(item, "late")
+        with self.assertRaises(Empty):
+            late.states.get(timeout=1)
 
     def test_last_will_is_sent_only_after_an_unclean_end(self) -> None:
         item = self.start("mqtt")
@@ -248,12 +263,24 @@ class MqttTests(FixtureCase):
             watcher.messages.get(timeout=0.5)
         lost.socket().shutdown(socket.SHUT_RDWR)
         self.assertEqual(watcher.messages.get(timeout=10)[:2], ("lab/will", b"gone"))
+        plain = self.client(item, "plain")
+        self.expect(plain, "Success")
+        plain.socket().shutdown(socket.SHUT_RDWR)
+        self.expect(plain, "disconnected")
+        self.expect(plain, "Success")
+        ends = {event["client_id"]: event["clean"] for event in self.events(item) if event["event"] == "disconnect"}
+        self.assertEqual(ends, {"clean": True, "lost": False, "plain": False})
 
     def test_credentials_are_checked_and_never_stored(self) -> None:
         with mock.patch.dict(os.environ, {fixtures.USERNAME: "device", fixtures.PASSWORD: PASSWORD}):
             item = self.start("mqtt")
         self.assertTrue(item["authentication"])
-        self.expect(self.client(item, "good", PASSWORD), "Success")
+        client = self.client(item, f"good-{PASSWORD}", PASSWORD)
+        self.expect(client, "Success")
+        client.publish(f"lab/{PASSWORD}/token=abc123", b"x", 1).wait_for_publish(10)
+        item = fixtures.status(item["id"])[0]
+        self.assertEqual(item["clients"], ["good-<redacted>"])
+        self.assertNotIn("abc123", Path(item["events_file"]).read_text(encoding="utf-8"))
         self.expect(self.client(item, "bad", "wrong-password"), "Not authorized")
         self.assertNotIn(PASSWORD, json.dumps(item))
         for path in Path(item["events_file"]).parent.iterdir():

@@ -1040,4 +1040,4 @@ def run_scenario(scenario: dict[str, Any], options: Options, services: Services)
                     return {"result": "blocked", "reasons": reasons, **head}
                 return runner.execute()
     except Refused as error:
-        return {**refused(str(error)), **head}
+        return {**refused("scenario", f"{scenario['name']}-{name}", str(error), services.known), **head}

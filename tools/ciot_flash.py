@@ -1,6 +1,7 @@
 """Program, reset, erase, and recover registered boards."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -24,10 +25,15 @@ RECOVERY = {"esptool-uart": ESP_TARGETS, "jlink": {"nrf52-pca10040"}}
 FLASH_BAUD = 460800
 IDENTIFY_SECONDS, ERASE_SECONDS, WRITE_SECONDS, HEALTH_SECONDS = 60, 300, 600, 20
 STABLE_SECONDS = 5
-# The lease must not end while a board is being written.
-OPERATION_SECONDS = 1200
+# nrfjprog writes one image per call: the SoftDevice and the application. esptool writes all of them at once.
+MAX_NRF_IMAGES = 2
+# The lease must not end while a board is being written. This covers the slowest recovery: three identification
+# steps and a reset, the erase, the writes, the health check, and time to open and close the port.
+OPERATION_SECONDS = 4 * IDENTIFY_SECONDS + ERASE_SECONDS + MAX_NRF_IMAGES * WRITE_SECONDS + HEALTH_SECONDS + 120
 # nRF52 UICR word that enables readback protection.
 APPROTECT = range(0x10001208, 0x1000120C)
+# nRF52 FICR words with the unique number of the chip.
+NRF_DEVICE_ID = 0x10000060
 
 Execute = Callable[[str, list[str], float], str]
 
@@ -81,11 +87,14 @@ def check_hardware(device_id: str, hardware_id: str) -> None:
             lab.save_state(path, state)
 
 
-def mark_needs_human(device_id: str, reason: str) -> None:
+def set_needs_human(device_id: str, reason: str) -> None:
+    """Keep every session away from the device, or allow it again when there is no reason."""
     path = lab.state_path()
     with lab.state_lock(path):
         state = lab.load_state(path)
-        state["devices"][device_id]["needs_human"] = {"reason": reason, "at": int(time.time())}
+        state["devices"][device_id].pop("needs_human", None)
+        if reason:
+            state["devices"][device_id]["needs_human"] = {"reason": reason, "at": int(time.time())}
         lab.save_state(path, state)
 
 
@@ -136,6 +145,8 @@ def stage_image(manifest_path: Path, target: str, folder: Path) -> dict[str, Any
         artifacts.append({**item, "path": copy.name})
     if not any(item["role"] == "flash" for item in artifacts):
         raise Refused("the manifest has no image to write")
+    if target not in ESP_TARGETS and len(artifacts) > MAX_NRF_IMAGES:
+        raise Refused(f"the manifest has more than {MAX_NRF_IMAGES} images to write")
     manifest["artifacts"] = artifacts
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
@@ -205,7 +216,7 @@ class NrfProgrammer:
         self.execute = execute
 
     def identify(self) -> str:
-        """Find the J-Link behind the serial port of the device, and check the chip it is connected to."""
+        """Find the J-Link behind the serial port of the device, and return the number of the chip connected to it."""
         rows = [line.split() for line in self.execute("list programmers", [*self.command, "--com"], IDENTIFY_SECONDS).splitlines()]
         serials = {
             row[0]
@@ -219,7 +230,13 @@ class NrfProgrammer:
         output = self.execute("identify", [*self.command, "--deviceversion"], IDENTIFY_SECONDS)
         if not re.search(r"\bNRF52832", output, re.IGNORECASE):
             raise Refused(f"the connected chip is not an nRF52832: {output.strip()[:80]}")
-        return f"jlink-{serial}"
+        # The J-Link can be moved to another board, so its own serial number does not identify the target.
+        read = [*self.command, "--memrd", f"0x{NRF_DEVICE_ID:08X}", "--n", "8"]
+        output = self.execute("read the chip number", read, IDENTIFY_SECONDS)
+        words = re.search(rf"^0x{NRF_DEVICE_ID:08X}:\s*([0-9A-F]{{8}})\s+([0-9A-F]{{8}})\b", output, re.IGNORECASE | re.MULTILINE)
+        if not words:
+            raise Failed("the chip did not report its number")
+        return f"nrf-{words.group(2)}{words.group(1)}".lower()
 
     def reset(self) -> None:
         self.execute("reset", [*self.command, "--reset"], IDENTIFY_SECONDS)
@@ -272,6 +289,16 @@ def wait_for_core(serial: dict[str, Any], protocol: Any, run: Run) -> None:
     deadline = time.monotonic() + HEALTH_SECONDS
     first: float | None = None
     problem = ""
+
+    def collect(logs: str) -> None:
+        nonlocal first
+        boots = run.recorder.boots
+        run.recorder.feed(logs.encode())
+        if run.recorder.faults or run.recorder.boots >= BOOT_LOOP:
+            raise Failed("the firmware crashed or restarted repeatedly")
+        if run.recorder.boots != boots:
+            first = None
+
     while time.monotonic() < deadline:
         try:
             with client:
@@ -283,12 +310,10 @@ def wait_for_core(serial: dict[str, Any], protocol: Any, run: Run) -> None:
                     except TransportError:
                         raise
                     except ClientError as error:
-                        run.recorder.feed(error.logs.encode())
+                        collect(error.logs)
                         first, problem = None, str(error)
                         continue
-                    run.recorder.feed(response.logs.encode())
-                    if run.recorder.faults or run.recorder.boots >= BOOT_LOOP:
-                        raise Failed("the firmware crashed or restarted repeatedly")
+                    collect(response.logs)
                     if not response.ok:
                         first, problem = None, response.error_name
                     elif first is None:
@@ -299,6 +324,7 @@ def wait_for_core(serial: dict[str, Any], protocol: Any, run: Run) -> None:
                     time.sleep(0.5)
         except TransportError as error:
             # A board with native USB is absent for a moment after the reset.
+            collect(error.logs)
             first, problem = None, str(error)
             time.sleep(0.5)
     raise Failed(f"the firmware did not answer Core info requests within {HEALTH_SECONDS} s: {problem or 'no second answer'}")
@@ -319,28 +345,28 @@ def operate(
     """Run flash, reset, erase, or recover on one board and return the evidence summary."""
     lab.validate_name(device_id, "device id")
     base = lab.state_path().parent
-    try:
-        device, serial = authorize(operation, device_id, owner, profile)
-        esp = device["target"] in ESP_TARGETS
-        command = tools["esptool" if esp else "nrfjprog"]
-        if not command:
-            raise Refused(f"{'esptool' if esp else 'nrfjprog'} was not found")
-        if operation == "recover":
-            if device["target"] not in RECOVERY.get(device.get("recovery", ""), ()):
-                raise Refused(f"no automatic recovery method is recorded for device {device_id}")
-            manifest_path = known_good_manifest(device_id)
-    except Refused as error:
-        return refused(str(error))
-
+    known = list(known)
+    # The checks come after the lock: an operation that ran meanwhile can have changed what is allowed.
     with lab.state_lock(base / "locks" / device_id), tempfile.TemporaryDirectory(prefix="image-", dir=base) as temporary:
         folder = Path(temporary)
         manifest = None
-        if operation in ("flash", "recover"):
-            try:
+        try:
+            device, serial = authorize(operation, device_id, owner, profile)
+            esp = device["target"] in ESP_TARGETS
+            command = tools["esptool" if esp else "nrfjprog"]
+            if not command:
+                raise Refused(f"{'esptool' if esp else 'nrfjprog'} was not found")
+            if (keep or operation == "recover") and not importlib.util.find_spec("serial"):
+                raise Refused("Python package pyserial is not installed, so the firmware could not be checked")
+            if operation == "recover":
+                if device["target"] not in RECOVERY.get(device.get("recovery", ""), ()):
+                    raise Refused(f"no automatic recovery method is recorded for device {device_id}")
+                manifest_path = known_good_manifest(device_id)
+            if operation in ("flash", "recover"):
                 assert manifest_path is not None
                 manifest = stage_image(manifest_path, device["target"], folder)
-            except Refused as error:
-                return refused(str(error))
+        except Refused as error:
+            return refused(operation, device_id, str(error), known)
         return perform(operation, device_id, device, serial, command, known, protocol, folder, manifest, keep, baud)
 
 
@@ -381,6 +407,10 @@ def perform(
     try:
         details["device"]["hardware_id"] = programmer.identify()
         check_hardware(device_id, details["device"]["hardware_id"])
+        if operation == "recover":
+            # Set before the first change, so that it also stays when this process is killed.
+            set_needs_human(device_id, "a recovery was started and did not finish")
+            details["needs_human"] = True
         if operation == "reset":
             programmer.reset()
         if operation in ("erase", "recover"):
@@ -389,16 +419,20 @@ def perform(
             programmer.write(folder, manifest)
         if operation == "recover" or keep:
             wait_for_core(serial, protocol, run)
+        if operation == "recover":
+            set_needs_human(device_id, "")
+            details["needs_human"] = False
         if keep:
             save_known_good(device_id, folder)
             details["known_good_saved"] = True
     except Refused as error:
-        blocked.append(str(error))
+        # After the first change of a recovery, a tool that does not start leaves the board without firmware.
+        (failed if details["needs_human"] else blocked).append(str(error))
     except KeyboardInterrupt:
         blocked.append("the operation was interrupted, so the content of the flash is unknown")
     except Failed as error:
         failed.append(str(error))
         if operation == "recover":
-            mark_needs_human(device_id, f"recovery failed: {redactor.text(str(error))}")
+            set_needs_human(device_id, f"recovery failed: {redactor.text(str(error))}")
             details["needs_human"] = True
     return run.finish(failed, blocked)
