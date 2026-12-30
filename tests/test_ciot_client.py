@@ -252,6 +252,15 @@ class RedactionTests(unittest.TestCase):
         client.poll(0.05)
         self.assertEqual(client.take_logs(), "pass:<redacted>\nready\n")
 
+    def test_line_without_an_end_does_not_grow_and_is_left_out(self) -> None:
+        client = ciot_client.CiotClient(ciot_client.Transport(), PROTOCOL)
+        chunks = [b"first\n" + b"x" * 9000, b"token: ab", b"c123\nnext\nlast\n"]
+        client.transport.take_log = lambda: chunks.pop(0)
+        self.assertEqual(client.take_logs(), "first\n")
+        self.assertEqual(client.take_logs(), "")
+        self.assertLess(len(client._log), 100)
+        self.assertEqual(client.take_logs(), ciot_client.OMITTED_LINE + "\nlast\n")
+
     def test_damaged_frame_content_does_not_reach_the_logs(self) -> None:
         def script(request):
             message = reply(request, iface=IfaceInfo(id=3, type=WIFI))
