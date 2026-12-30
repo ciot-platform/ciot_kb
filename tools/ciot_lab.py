@@ -614,7 +614,7 @@ def scenario_services(source: Path, protocol: Any) -> Services:
     return Services(
         protocol=protocol,
         known=known,
-        build=lambda target, project, seconds: build(target, project, None, context.tools, repository, seconds),
+        build=lambda target, project, seconds, config: build(target, project, config, context.tools, repository, seconds),
         build_reasons=lambda target: build_reasons(target, context),
         program_reasons=program_reasons,
         operate=program,

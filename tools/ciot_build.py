@@ -33,6 +33,7 @@ WIFI_SETTINGS = Path("examples") / "common" / "wifi_settings.local.h"
 SOFTDEVICE = Path("components") / "softdevice" / "s132" / "hex" / "s132_nrf52_7.2.0_softdevice.hex"
 # Values that belong to the chip of the source configuration, not to the project.
 CHIP_CONFIG = re.compile(r"CONFIG_(IDF_TARGET|IDF_FIRMWARE|SOC_)")
+MAX_NAME = 40
 # Options whose firmware writes eFuses by itself.
 IRREVERSIBLE_CONFIG = re.compile(
     r"^CONFIG_(SECURE_BOOT|SECURE_BOOT_V[12]_ENABLED|SECURE_FLASH_ENC_ENABLED|SECURE_DISABLE_ROM_DL_MODE"
@@ -77,10 +78,11 @@ def output_name(target: str, project: str, sdkconfig: str | None) -> str:
         parts.append(project)
     if sdkconfig:
         parts.append(sdkconfig)
+    name = "-".join(re.sub(r"[^a-z0-9]+", "-", part.lower()).strip("-") for part in parts)
     if len(parts) > 1:
-        # Different names can be equal after the replacement below.
-        parts.append(hashlib.sha256("\0".join(parts).encode()).hexdigest()[:8])
-    return "-".join(re.sub(r"[^a-z0-9]+", "-", part.lower()).strip("-") for part in parts)
+        # Different inputs can give the same name. A long one breaks ESP-IDF builds on Windows, which limits paths.
+        name = f"{name[:MAX_NAME].strip('-')}-{hashlib.sha256(chr(0).join(parts).encode()).hexdigest()[:8]}"
+    return name
 
 
 def inside(root: Path, relative: str, label: str) -> Path:

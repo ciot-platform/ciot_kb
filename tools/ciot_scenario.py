@@ -28,6 +28,8 @@ from ciot_run import HostProgram, Run, find_program, refused
 SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
 SCHEMA = 1
 TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040")
+# Joins the Wi-Fi network by itself, so the board can be reached over HTTP.
+NETWORK_CONFIG = "examples/testbench/esp32/sdkconfig.network"
 # The testbench is the only firmware that every scenario can rely on.
 TESTBENCH = {
     "windows": "examples/testbench/host",
@@ -80,7 +82,7 @@ STEPS = {
     "wait": kind("seconds"),
 }
 BOARD_ONLY = {"restart", "reset"}
-COMMON = {"do", "on", "note"}
+COMMON = {"do", "on", "note", "transport"}
 FIELDS = {"schema", "name", "suite", "covers", "targets", "steps"}
 OPTIONAL_FIELDS = {"cleanup", "inputs", "known_issues", "timeout_seconds", "transport"}
 
@@ -331,8 +333,9 @@ def validate(scenario: Any, stem: str, protocol: Any) -> None:
         except (Invalid, re.error) as error:
             raise Invalid(f"{where}: {error}") from None
     for target in targets:
-        checks = [step for step in active(steps, target) if STEPS[step["do"]].evidence]
-        require(checks, f"no step proves anything on {target}")
+        for transport in [scenario["transport"]] if "transport" in scenario else ["uart", "http"]:
+            checks = [step for step in active(steps, target, transport) if STEPS[step["do"]].evidence]
+            require(checks, f"no step proves anything on {target} over {transport}")
         if target in lab.HOST_TARGETS:
             require(not (names := {step["do"] for step in active([*steps, *cleanup], target)} & BOARD_ONLY), f"{', '.join(names)} needs a board; add \"on\": \"board\"")
 
@@ -352,6 +355,7 @@ def check_step(step: dict[str, Any], started: dict[str, str], inputs: dict[str, 
     require(not (missing := spec.required - given), f"{name} needs {', '.join(sorted(missing))}")
     require(not (unknown := given - spec.required - spec.optional), f"{name} has no {', '.join(sorted(unknown))}")
     require(step.get("on", "board") in ("board", "host"), "on must be board or host")
+    require(step.get("transport", "uart") in ("uart", "http"), "transport must be uart or http")
     for key in ("within", "seconds"):
         require(key not in step or number(step[key], 0.1, 600), f"{key} must be from 0.1 to 600")
     for text in placeholders(step):
@@ -430,9 +434,10 @@ def check_message(step: dict[str, Any], protocol: Any) -> None:
             raise Invalid(f"expectation for {path}: {error}") from None
 
 
-def active(steps: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
+def active(steps: list[dict[str, Any]], target: str, transport: str = "http") -> list[dict[str, Any]]:
     where = "host" if target in lab.HOST_TARGETS else "board"
-    return [step for step in steps if step.get("on", where) == where]
+    transport = "http" if where == "host" else transport
+    return [step for step in steps if step.get("on", where) == where and step.get("transport", transport) == transport]
 
 
 # Run
@@ -442,12 +447,13 @@ def active(steps: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
 class Services:
     """What the runner needs from the lab commands.
 
-    `build` returns a manifest. `operate` programs a board: operation, device, owner, serial profile, and manifest.
+    `build` takes the target, project, time limit, and ESP configuration, and returns a manifest.
+    `operate` programs a board: operation, device, owner, serial profile, and manifest.
     """
 
     protocol: Any
     known: list[str]
-    build: Callable[[str, str, float], dict[str, Any]]
+    build: Callable[[str, str, float, str | None], dict[str, Any]]
     build_reasons: Callable[[str], list[str]]
     program_reasons: Callable[[str], list[str]]
     operate: Callable[[str, str, str, str, Path], dict[str, Any]]
@@ -467,8 +473,13 @@ class Options:
     reuse_build: bool = False
 
 
-def manifest_path(target: str) -> Path:
-    return lab.state_path().parent / "builds" / output_name(target, TESTBENCH[target], None) / "manifest.json"
+def configuration(options: Options) -> str | None:
+    return NETWORK_CONFIG if options.transport == "http" and options.target in ESP_TARGETS else None
+
+
+def manifest_path(options: Options) -> Path:
+    name = output_name(options.target, TESTBENCH[options.target], configuration(options))
+    return lab.state_path().parent / "builds" / name / "manifest.json"
 
 
 @contextmanager
@@ -529,8 +540,8 @@ class Runner:
         self.services = services
         self.protocol = services.protocol
         self.host = options.target in lab.HOST_TARGETS
-        self.steps = active(scenario["steps"], options.target)
-        self.cleanup_steps = active(scenario.get("cleanup", []), options.target)
+        self.steps = active(scenario["steps"], options.target, options.transport)
+        self.cleanup_steps = active(scenario.get("cleanup", []), options.target, options.transport)
         self.values: dict[str, Any] = {"host": options.bind, "run": secrets.token_hex(4)}
         self.values.update({f"inputs.{name}": value for name, value in options.inputs.items()})
         self.device: dict[str, Any] | None = None
@@ -572,7 +583,7 @@ class Runner:
             reasons.append(wanted)
         if absent := [name for name in self.scenario.get("inputs", {}) if f"inputs.{name}" in used and name not in options.inputs]:
             reasons += [f"input {name} is missing: {self.scenario['inputs'][name]}" for name in absent]
-        if {"wifi.ssid", "wifi.password"} & used:
+        if {"wifi.ssid", "wifi.password"} & used or configuration(options):
             network = self.services.wifi()
             if network is None:
                 reasons.append("no test Wi-Fi network is saved in ciot_c")
@@ -798,7 +809,8 @@ class Runner:
         # Opening the port can restart the board.
         self.run.recorder.requested_boots += 1
         try:
-            session.wait(ciot_control.CONNECT_SECONDS)
+            # A board on the network has to join it first.
+            session.wait(ciot_control.RESTART_SECONDS if configuration(self.options) else ciot_control.CONNECT_SECONDS)
         except ClientError as error:
             session.close()
             self.check_program()
@@ -818,7 +830,7 @@ class Runner:
 
     def load_manifest(self) -> dict[str, Any]:
         try:
-            self.manifest = json.loads(manifest_path(self.options.target).read_text(encoding="utf-8"))
+            self.manifest = json.loads(manifest_path(self.options).read_text(encoding="utf-8"))
         except FileNotFoundError:
             raise Refused("the testbench was not built yet") from None
         self.run.details["source"] = self.manifest["source"]
@@ -829,7 +841,7 @@ class Runner:
         assert self.options.device_id is not None
         self.disconnect()
         summary = self.services.operate(
-            operation, self.options.device_id, self.owner, self.serial_profile, manifest_path(self.options.target)
+            operation, self.options.device_id, self.owner, self.serial_profile, manifest_path(self.options)
         )
         details["bundle"] = summary.get("bundle", "")
         if summary["result"] != "pass":
@@ -843,7 +855,9 @@ class Runner:
         if self.options.reuse_build and not step.get("fresh") and self.reusable():
             details["reused"] = True
         else:
-            manifest = self.services.build(target, TESTBENCH[target], self.remaining(MAX_SECONDS))
+            manifest = self.services.build(
+                target, TESTBENCH[target], self.remaining(MAX_SECONDS), configuration(self.options)
+            )
             if manifest["result"] != "pass":
                 error = Failed if manifest["result"] == "fail" else Refused
                 raise error(f"the build did not pass: {'; '.join(manifest['reasons'])} (see {manifest.get('log', 'no log')})")
@@ -852,7 +866,7 @@ class Runner:
     def reusable(self) -> bool:
         """A build of uncommitted changes is never reused: nothing tells whether they are still the same."""
         try:
-            manifest = json.loads(manifest_path(self.options.target).read_text(encoding="utf-8"))
+            manifest = json.loads(manifest_path(self.options).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
         now = self.services.repository()
@@ -876,7 +890,7 @@ class Runner:
             raise Refused(f"another program already uses port {address.port}")
         names = [Path(item["path"]).stem for item in manifest["artifacts"] if item["role"] == "program"]
         try:
-            program = find_program(manifest_path(self.options.target), self.options.target, names[0])[1]
+            program = find_program(manifest_path(self.options), self.options.target, names[0])[1]
         except ValueError as error:
             raise Refused(str(error)) from error
         self.program = HostProgram(self.run, program)

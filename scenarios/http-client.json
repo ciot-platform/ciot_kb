@@ -8,7 +8,7 @@
   "steps": [
     {"do": "build"},
     {"do": "deploy"},
-    {"do": "send", "on": "board", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}},
+    {"do": "send", "on": "board", "transport": "uart", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}},
     {"do": "read", "on": "board", "iface": "WIFI", "data": "status", "within": 30, "expect": {"status.tcp.state": "TCP_STATE_CONNECTED"}},
     {"do": "fixture_start", "id": "peer", "kind": "http"},
     {"do": "send", "iface": "HTTP_CLIENT", "seconds": 10,
