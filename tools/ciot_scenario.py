@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterator
 import ciot_control
 import ciot_fixtures as fixtures
 import local_state as lab
+from ciot_build import output_name
 from ciot_client import CiotClient, ClientError, DeviceBusy, HttpTransport, MqttTransport, Redactor
 from ciot_control import HOST_PINS, HOST_URL, MAX_PINS, Session, board_transport
 from ciot_flash import ESP_TARGETS, Failed, Refused
@@ -460,8 +461,7 @@ class Options:
 
 
 def manifest_path(target: str) -> Path:
-    folder = re.sub(r"[^a-z0-9]+", "-", f"{target}-{TESTBENCH.get(target, '')}")
-    return lab.state_path().parent / "builds" / folder / "manifest.json"
+    return lab.state_path().parent / "builds" / output_name(target, TESTBENCH[target], None) / "manifest.json"
 
 
 @contextmanager

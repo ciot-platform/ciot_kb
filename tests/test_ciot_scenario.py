@@ -11,6 +11,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tools")]
 
+import ciot_build  # noqa: E402
 import ciot_fixtures  # noqa: E402
 import ciot_scenario as runner  # noqa: E402
 import local_state as lab  # noqa: E402
@@ -227,7 +228,7 @@ class RunnerTests(ControlCase):
 
     def build(self, target: str, project: str, seconds: float) -> dict:
         self.operations.append("build")
-        path = runner.manifest_path(target)
+        path = lab.state_path().parent / "builds" / ciot_build.output_name(target, project, None) / "manifest.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         manifest = {"result": "pass", "build_id": BUILD_ID, "source": self.services.repository(), "artifacts": [], "reasons": []}
         path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -435,7 +436,7 @@ class RunnerTests(ControlCase):
         stop.assert_called_once_with("f1", "me")
 
     def test_build_is_reused_only_for_the_same_clean_commit(self) -> None:
-        self.build("esp32", "", 0)
+        self.build("esp32", runner.TESTBENCH["esp32"], 0)
         self.operations.clear()
         options = runner.Options("esp32", "board", "me", reuse_build=True)
         value = {**scenario({"do": "build"}, {"do": "deploy"}, CONFIGURE), "sha256": "0"}
