@@ -517,7 +517,7 @@ def fixture(args: argparse.Namespace) -> int:
             found = [fixtures.change(args.id, args.owner, args.online, faults)]
         else:
             found = [fixtures.stop(args.id, args.owner)]
-    except fixtures.FixtureError as error:
+    except (fixtures.FixtureError, OSError, ValueError) as error:
         return report_result({"result": "blocked", "reasons": [str(error)]})
     reasons = [f"{item['id']} is {item['health']}" for item in found if item.get("health") in ("lost", "failed")]
     return report_result({"result": "fail" if reasons else "pass", "reasons": reasons, "fixtures": found})
