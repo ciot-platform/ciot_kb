@@ -104,6 +104,13 @@ class FrameDecoderTests(unittest.TestCase):
         self.assertEqual(decoder.feed(b"{\x02\x00abX" + frame(b"no") + frame(b"ok")), [b"ok"])
         self.assertEqual(decoder.rejected, 1)
 
+    def test_lines_after_a_damaged_size_are_marked_until_the_next_frame(self) -> None:
+        decoder = self.decoder()
+        self.assertEqual(decoder.feed(b"boot\n{\xff\xffone\ntwo\nthree\n" + frame(b"ok") + b"ready\n"), [b"ok"])
+        self.assertIn(b"three", decoder.log)
+        text = Redactor().lines(bytes(decoder.log) + b"next\nlater\n")
+        self.assertEqual(text, f"boot\n{ciot_client.OMITTED_LINE}\nlater\n")
+
     def test_unfinished_frame_is_abandoned_only_when_idle(self) -> None:
         decoder = self.decoder()
         self.assertEqual(decoder.feed(b"{\x00\x04cut" + frame(b"ok")), [])
@@ -153,6 +160,17 @@ class CorrelationTests(unittest.TestCase):
                 self.assertFalse(response.ok)
                 with self.assertRaises(RequestTimeout):
                     ask(lambda request: [packed(reply(request, iface=sender))])
+
+    def test_refusal_for_another_interface_is_not_a_response(self) -> None:
+        for sender in (
+            IfaceInfo(id=9, type=IfaceType.IFACE_TYPE_UNDEFINED),
+            IfaceInfo(id=9, type=IfaceType.IFACE_TYPE_CIOT),
+        ):
+            with self.subTest(sender=sender.type):
+                _, response = ask(
+                    lambda request: [packed(reply(request, error=1, iface=sender)) + packed(reply(request))]
+                )
+                self.assertTrue(response.ok)
 
     def test_unknown_error_code_is_reported(self) -> None:
         _, response = ask(lambda request: [packed(reply(request, error=9999))])
@@ -221,11 +239,27 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(client.take_logs(), "joining with <redacted> now\n")
         self.assertNotIn("correct", response.logs)
 
+    def test_short_and_multiline_secrets_are_removed(self) -> None:
+        redactor = Redactor()
+        redactor.learn_value("abc")
+        redactor.learn_value("alpha\nbeta")
+        self.assertEqual(redactor.lines(b"[abc] abcd\n"), "[<redacted>] abcd\n")
+        self.assertEqual(redactor.lines(b"alpha\nbeta\n"), "<redacted>\n<redacted>\n")
+
     def test_unfinished_log_line_waits_for_its_end(self) -> None:
         client, response = ask(lambda request: [b"pass:hun" + packed(reply(request)), b"ter22\nready\n"])
         self.assertEqual(response.logs, "")
         client.poll(0.05)
         self.assertEqual(client.take_logs(), "pass:<redacted>\nready\n")
+
+    def test_line_without_an_end_does_not_grow_and_is_left_out(self) -> None:
+        client = ciot_client.CiotClient(ciot_client.Transport(), PROTOCOL)
+        chunks = [b"first\n" + b"x" * 9000, b"token: ab", b"c123\nnext\nlast\n"]
+        client.transport.take_log = lambda: chunks.pop(0)
+        self.assertEqual(client.take_logs(), "first\n")
+        self.assertEqual(client.take_logs(), "")
+        self.assertLess(len(client._log), 100)
+        self.assertEqual(client.take_logs(), ciot_client.OMITTED_LINE + "\nlast\n")
 
     def test_damaged_frame_content_does_not_reach_the_logs(self) -> None:
         def script(request):
@@ -310,6 +344,21 @@ class HttpTests(unittest.TestCase):
             self.assertTrue(self.info(client).ok)
         with http_client(lambda request, count: (503, b"", {"Retry-After": "1"}), 0.3) as (client, _):
             with self.assertRaises(DeviceBusy):
+                self.info(client)
+
+    def test_oversized_response_is_rejected(self) -> None:
+        def script(request, count):
+            message = reply(request)
+            return 200, message.SerializeToString().ljust(ciot_client.MAX_PAYLOAD + 1, b"\0"), {}
+
+        with http_client(script) as (client, _):
+            with self.assertRaisesRegex(DecodeError, "larger"):
+                self.info(client)
+
+    def test_connection_timeout_is_a_timeout(self) -> None:
+        client = CiotClient(HttpTransport("http://127.0.0.1:1/"), PROTOCOL)
+        with mock.patch("socket.create_connection", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(RequestTimeout):
                 self.info(client)
 
     def test_status_codes_map_to_errors(self) -> None:

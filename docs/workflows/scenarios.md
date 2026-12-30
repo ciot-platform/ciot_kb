@@ -12,7 +12,8 @@ python tools/ciot_lab.py scenario run --suite mqtt --device <id> --owner <owner>
 |---|---|
 | `--suite` | Runs every scenario of one suite |
 | `--device`, `--owner` | Registered board and lease owner. Without them, a host program is tested. |
-| `--transport`, `--profile` | How to reach the board: `uart`, the default, or `http` |
+| `--transport` | How to reach the board: `uart`, the default, or `http` |
+| `--profile` | Saved serial profile, or HTTP endpoint with `--transport http`. Programming uses the same serial profile, and `runtime` with `http`. |
 | `--bind` | Address of this host on the test network. Fixtures for a board need it. |
 | `--input NAME=VALUE` | Value that the scenario asks for, for example a free static address |
 | `--reuse-build` | Skips the build when the same commit, without local changes, was already built, and the flash when the board already runs that build |
@@ -79,7 +80,9 @@ Every step has `do`, and can have `note` and `on` (`board` or `host`) to limit i
 | `fixture_events` | `id`, `event`, `where`, `min`, `max`, `within` | Counts what the fixture received |
 | `wait` | `seconds` | Waits |
 
-`data` of `send` uses the field names of the message in `ciot_protos`. Bytes are a text, `{"hex": "..."}`, or `{"ip": "..."}`. Paths in `expect` start inside the data of the interface, such as `status.state`, and are compared with a value or with `min`, `max`, `not`, `match`, `size`, `hex`, or `ip`. A field that the answer does not have never matches.
+`data` of `send` uses the field names of the message in `ciot_protos`. Bytes are a text, `{"hex": "..."}`, or `{"ip": "..."}`. Paths in `expect` start inside the data of the interface, such as `status.state`, and are compared with a value or with `min`, `max`, `not`, `match`, `size`, `hex`, or `ip`. The expectation must fit the type of the field: enum names are checked by `scenario list`, and lists need an index, such as `info.ifaces.0`, or `size`. A field that the answer does not have never matches.
+
+Grants, safe pins, and the lease are checked for all steps before the build, and again right before each step that changes something.
 
 `via` sends the request through an MQTT fixture. Its topics are named from the device side, as in the MQTT client configuration.
 
@@ -97,12 +100,12 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 | `gpio` | `gpio-output` | see `scenario list` | Windows: `pass`, `simulated` |
 | `http` | `http-client` | see `scenario list` | Windows: `pass`, `observed` |
 | `mqtt` | `mqtt-publish` | see `scenario list` | Windows: `pass`, `observed` |
-| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `pass`, `observed` |
+| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166) |
 | `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155) |
 | `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
 | `ota` | `ota-esp32` | ESP32, ESP32-S3 | not run |
 
-The Windows results are from commit `afa8136` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
+The Windows results are from commit `fafa24e` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
 
 Update a row, and the [capability matrix](../capabilities.md) when it is affected, after a run on a new target or with a different result.
 

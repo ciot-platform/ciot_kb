@@ -28,7 +28,7 @@ ESP boards are programmed with esptool over the saved port, and nRF52 with `nrfj
 3. The saved port is connected and has the USB identity of the device.
 4. The image passed its build, is for the target of the device, and still has the SHA-256 of the manifest.
 5. The connected chip is the expected type.
-6. The board is the one seen before. A USB identity can belong to the socket instead of the board, so the first operation records the MAC address or J-Link serial number. After replacing a board, the user runs `bind-device` again.
+6. The board is the one seen before. A USB identity can belong to the socket or the programmer instead of the board, so the first operation records the MAC address of an ESP or the device number of an nRF52. After replacing a board, the user runs `bind-device` again.
 
 Steps 5 and 6 reset the board, because an ESP chip identifies itself only in its bootloader.
 
@@ -48,7 +48,7 @@ A `pass` of `flash` does not mean that the firmware runs. Use `monitor` or a CIO
 
 - The board must have a recovery method: `esptool-uart` for ESP, `jlink` for nRF52. It is set with `set-device --recovery`.
 - The board works when its Core answers info requests over the saved UART for five seconds without a crash. `--save-known-good` uses the same test, so use the testbench image, which always answers there.
-- If recovery fails, the device is marked `needs_human` and every later operation is refused, including reads. After checking the board, the user runs `python tools/local_state.py clear-needs-human --id <id> --confirm`. An AI session must not run it on its own initiative.
+- If recovery fails or is interrupted after the erase began, the device is marked `needs_human` and every later operation is refused, including reads. After checking the board, the user runs `python tools/local_state.py clear-needs-human --id <id> --confirm`. An AI session must not run it on its own initiative.
 
 ## What cannot be done
 

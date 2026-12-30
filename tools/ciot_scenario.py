@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterator
 import ciot_control
 import ciot_fixtures as fixtures
 import local_state as lab
+from ciot_build import output_name
 from ciot_client import CiotClient, ClientError, DeviceBusy, HttpTransport, MqttTransport, Redactor
 from ciot_control import HOST_PINS, HOST_URL, MAX_PINS, Session, board_transport
 from ciot_flash import ESP_TARGETS, Failed, Refused
@@ -174,13 +175,56 @@ def data_field(protocol: Any, iface: str) -> str:
     return name
 
 
-def check_path(descriptor: Any, path: str) -> None:
-    current = descriptor
+def check_path(descriptor: Any, path: str) -> str:
+    """Return the kind of value at the path: bool, number, text, bytes, list, message, or the name of an enum."""
+    current, kind = descriptor, "message"
     for part in path.split("."):
-        if part.isdigit():
+        if part.isdecimal():
+            require(kind in ("list", "bytes"), f"{path} has an index on a field that is not a list")
+            kind = element if kind == "list" else "number"
             continue
-        require(current is not None and part in current.fields_by_name, f"unknown field {path}")
-        current = current.fields_by_name[part].message_type
+        require(kind == "message" and part in current.fields_by_name, f"unknown field {path}")
+        found = current.fields_by_name[part]
+        current = found.message_type
+        if current is not None:
+            element = "message"
+        elif found.enum_type is not None:
+            element = found.enum_type.full_name
+        else:
+            element = {found.TYPE_BOOL: "bool", found.TYPE_STRING: "text", found.TYPE_BYTES: "bytes"}.get(found.type, "number")
+        # Newer protobuf packages replaced the label.
+        repeated = found.is_repeated if hasattr(found, "is_repeated") else found.label == found.LABEL_REPEATED
+        kind = "list" if repeated else element
+    return kind
+
+
+def check_expected(expected: Any, kind: str, names: Any = ()) -> None:
+    """Reject an expectation that can never be met, or always is. The kind is empty when it is not known."""
+    if isinstance(expected, dict):
+        require(expected and set(expected) <= MATCHERS, f"unknown matchers in {expected}")
+        allowed = {"list": {"size"}, "message": set(), "bool": {"not"}, "number": MATCHERS - {"hex", "ip", "size"}}
+        allowed |= {"text": {"not", "match", "size"}, "bytes": MATCHERS - {"min", "max"}, "": MATCHERS}
+        require(not (wrong := set(expected) - allowed.get(kind, {"not", "match"})), f"{', '.join(sorted(wrong))} cannot be used here")
+        if {"hex", "ip"} & set(expected):
+            to_bytes(expected)
+        for name in {"min", "max"} & set(expected):
+            require(number(expected[name], float("-inf"), float("inf")), f"{name} needs a number")
+        require(whole(expected.get("size", 0), 0, 2**31), "size needs a whole number")
+        if "match" in expected:
+            require(isinstance(expected["match"], str), "match needs a text")
+            re.compile(expected["match"])
+        if "not" in expected:
+            check_expected(expected["not"], kind, names)
+        return
+    require(kind not in ("list", "message"), "a list needs an index or size, and a message needs one of its fields")
+    if kind == "bool":
+        require(isinstance(expected, bool), f"expected true or false, not {expected!r}")
+    elif kind == "number":
+        require(number(expected, float("-inf"), float("inf")), f"expected a number, not {expected!r}")
+    elif kind in ("text", "bytes"):
+        require(isinstance(expected, str), f"expected a text, not {expected!r}")
+    elif kind:
+        require(expected in names, f"{kind} has no value {expected}")
 
 
 def field_value(message: Any, path: str) -> Any:
@@ -212,6 +256,10 @@ def matches(actual: Any, expected: Any) -> bool:
         return actual == to_bytes(expected)
     if not isinstance(expected, dict):
         return actual == expected
+    if set(expected) & {"hex", "ip"} or set(expected) & {"min", "max"} and not number(actual, float("-inf"), float("inf")):
+        return False
+    if "size" in expected and not hasattr(actual, "__len__"):
+        return False
     text = actual.decode("utf-8", errors="replace") if isinstance(actual, bytes) else str(actual)
     return all((
         "min" not in expected or actual >= expected["min"],
@@ -263,11 +311,16 @@ def validate(scenario: Any, stem: str, protocol: Any) -> None:
     steps, cleanup = scenario["steps"], scenario.get("cleanup", [])
     require(isinstance(steps, list) and isinstance(cleanup, list) and steps, "steps and cleanup must be lists")
     require(len(steps) + len(cleanup) <= MAX_STEPS, f"at most {MAX_STEPS} steps are allowed")
-    started: dict[str, str] = {}
+    # A step can use only what the steps before it started on the same kind of target.
+    started: dict[str, dict[str, str]] = {"host" if target in lab.HOST_TARGETS else "board": {} for target in targets}
     for position, step in enumerate([*steps, *cleanup], 1):
         where = f"step {position}" if position <= len(steps) else f"cleanup step {position - len(steps)}"
         try:
-            check_step(step, started, inputs, protocol)
+            require(isinstance(step, dict), "a step must be an object")
+            places = [place for place in started if step.get("on", place) == place]
+            require(places or step.get("on") not in ("board", "host"), "no target runs this step")
+            for place in places or list(started):
+                check_step(step, started[place], inputs, protocol)
         except (Invalid, re.error) as error:
             raise Invalid(f"{where}: {error}") from None
     for target in targets:
@@ -281,8 +334,12 @@ def number(value: Any, low: float, high: float) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
 
 
-def check_step(step: Any, started: dict[str, str], inputs: dict[str, str], protocol: Any) -> None:
-    require(isinstance(step, dict) and step.get("do") in STEPS, f"unknown step {step.get('do') if isinstance(step, dict) else step}")
+def whole(value: Any, low: int, high: int) -> bool:
+    return isinstance(value, int) and number(value, low, high)
+
+
+def check_step(step: dict[str, Any], started: dict[str, str], inputs: dict[str, str], protocol: Any) -> None:
+    require(step.get("do") in STEPS, f"unknown step {step.get('do')}")
     name, spec = step["do"], STEPS[step["do"]]
     given = set(step) - COMMON
     require(not (missing := spec.required - given), f"{name} needs {', '.join(sorted(missing))}")
@@ -303,11 +360,13 @@ def check_step(step: Any, started: dict[str, str], inputs: dict[str, str], proto
             require(started.get(via["fixture"]) == "mqtt", "via needs an mqtt fixture that was started before")
     elif name == "burst":
         check_message(resolve(step, sample), protocol)
-        require(number(step["count"], 2, MAX_BURST), f"count must be from 2 to {MAX_BURST}")
+        require(whole(step["count"], 2, MAX_BURST), f"count must be a whole number from 2 to {MAX_BURST}")
         require("min_ok" in step or "min_busy" in step, "burst needs min_ok or min_busy")
+        for key in ("min_ok", "min_busy"):
+            require(whole(step.get(key, 0), 0, step["count"]), f"{key} must be a whole number up to count")
         require(("over" in step) == ("port" in step), "over and port belong together")
         require(step.get("over", "WIFI") in ("WIFI", "ETH"), "over must be WIFI or ETH")
-        require(number(step.get("port", 80), 1, 65535), "port must be from 1 to 65535")
+        require(whole(step.get("port", 80), 1, 65535), "port must be a whole number from 1 to 65535")
     elif name == "expect_log":
         re.compile(step["pattern"])
     elif name.startswith("gpio_"):
@@ -317,7 +376,7 @@ def check_step(step: Any, started: dict[str, str], inputs: dict[str, str], proto
         require(all(re.fullmatch(r"\$\{pin[1-9]\d?\}", pin) for pin in pins), "pins must be ${pin1}, ${pin2}, ...")
         allowed = r"(input|output)(:(up|down))?" if name == "gpio_configure" else r"low|high|blinking"
         require(all(re.fullmatch(allowed, str(value)) for value in pins.values()), f"{name} has an invalid pin setting")
-        require(number(step.get("blink_ms", 500), 10, 60000), "blink_ms must be from 10 to 60000")
+        require(whole(step.get("blink_ms", 500), 10, 60000), "blink_ms must be a whole number from 10 to 60000")
     elif name == "fixture_start":
         lab.validate_name(str(step["id"]), "fixture id")
         require(step["id"] not in started, f"fixture {step['id']} was already started")
@@ -332,7 +391,10 @@ def check_step(step: Any, started: dict[str, str], inputs: dict[str, str], proto
             require("faults" in step or "online" in step, "fixture_set needs faults or online")
         else:
             require("min" in step or "max" in step, "fixture_events needs min or max")
+            require(all(whole(step.get(key, 0), 0, 2**31) for key in ("min", "max")), "min and max must be whole numbers")
             require(isinstance(step.get("where", {}), dict), "where must be an object")
+            for value in resolve(step.get("where", {}), sample).values():
+                check_expected(value, "")
 
 
 def check_message(step: dict[str, Any], protocol: Any) -> None:
@@ -353,10 +415,12 @@ def check_message(step: dict[str, Any], protocol: Any) -> None:
     expected = step.get("expect", {})
     require(isinstance(expected, dict), "expect must be an object")
     for path, value in expected.items():
-        check_path(descriptor, path)
-        require(not isinstance(value, dict) or value and set(value) <= MATCHERS, f"invalid expectation for {path}")
-        if isinstance(value, dict) and "match" in value:
-            re.compile(value["match"])
+        kind = check_path(descriptor, path)
+        enum = descriptor.file.pool.FindEnumTypeByName(kind) if "." in kind else None
+        try:
+            check_expected(value, kind, enum.values_by_name if enum else ())
+        except (Invalid, re.error) as error:
+            raise Invalid(f"expectation for {path}: {error}") from None
 
 
 def active(steps: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
@@ -369,13 +433,17 @@ def active(steps: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
 
 @dataclass
 class Services:
-    """What the runner needs from the lab commands. `operate` programs a board and `build` returns a manifest."""
+    """What the runner needs from the lab commands.
+
+    `build` returns a manifest. `operate` programs a board: operation, device, owner, serial profile, and manifest.
+    """
 
     protocol: Any
     known: list[str]
     build: Callable[[str, str, float], dict[str, Any]]
     build_reasons: Callable[[str], list[str]]
-    operate: Callable[[str, str, str, Path], dict[str, Any]]
+    program_reasons: Callable[[str], list[str]]
+    operate: Callable[[str, str, str, str, Path], dict[str, Any]]
     repository: Callable[[], dict[str, Any]]
     wifi: Callable[[], tuple[str, str] | None]
 
@@ -393,8 +461,7 @@ class Options:
 
 
 def manifest_path(target: str) -> Path:
-    folder = re.sub(r"[^a-z0-9]+", "-", f"{target}-{TESTBENCH.get(target, '')}")
-    return lab.state_path().parent / "builds" / folder / "manifest.json"
+    return lab.state_path().parent / "builds" / output_name(target, TESTBENCH[target], None) / "manifest.json"
 
 
 @contextmanager
@@ -510,32 +577,45 @@ class Runner:
                     check_message(resolve(step, lambda name: self.values.get(name, sample(name))), self.protocol)
                 except Invalid as error:
                     reasons.append(f"the given values do not fit: {error}")
+        if self.device is not None and names & {"deploy", "reset"}:
+            reasons += self.services.program_reasons(options.target)
         if self.device is not None and not reasons:
             reasons += self.permissions(steps)
         return reasons
 
     def permissions(self, steps: list[dict[str, Any]]) -> list[str]:
         """Ask for everything at the start, so that a missing grant does not leave a board half way."""
-        wanted: dict[str, set[int]] = {}
-        for step in steps:
-            step = resolve(step, lambda name: self.values.get(name, sample(name)))
-            operation = STEPS[step["do"]].operation
-            pins = set(step.get("pins", {}))
-            if step["do"] == "send":
-                operation = SEND_OPERATIONS.get(step["iface"], operation)
-                if step["iface"] == "UART":
-                    numbers = step["data"].get("config", {}).get("gpio", {}).values()
-                    if used := {pin for pin in numbers if pin >= 0}:
-                        wanted.setdefault("gpio", set()).update(used)
-            if operation:
-                wanted.setdefault(operation, set()).update(pins)
         reasons = []
-        for operation, pins in sorted(wanted.items()):
+        for step in steps:
             try:
-                self.open_transport(operation, sorted(pins))
+                self.authorize(resolve(step, lambda name: self.values.get(name, sample(name))))
             except Refused as error:
                 reasons.append(str(error))
         return list(dict.fromkeys(reasons))
+
+    def authorize(self, step: dict[str, Any]) -> None:
+        """Refuse the step unless this session may run exactly this operation on these pins now."""
+        name = step["do"]
+        operation = STEPS[name].operation
+        wanted = {operation: sorted(step.get("pins", {}))} if operation else {}
+        if name == "send":
+            wanted = {SEND_OPERATIONS.get(step["iface"], operation): []}
+            if step["iface"] == "UART":
+                numbers = step["data"].get("config", {}).get("gpio", {}).values()
+                if used := sorted({pin for pin in numbers if pin >= 0}):
+                    wanted["gpio"] = used
+        for operation, pins in wanted.items():
+            if name in ("deploy", "reset"):
+                # The programmer always works through the serial port, whatever the transport of the API is.
+                assert self.options.device_id is not None
+                board_transport(operation, self.options.device_id, self.options.owner, "uart", self.serial_profile, pins)
+            else:
+                self.open_transport(operation, pins)
+
+    @property
+    def serial_profile(self) -> str:
+        """With the http transport, --profile names an endpoint."""
+        return self.options.profile or "runtime" if self.options.transport == "uart" else "runtime"
 
     def open_transport(self, operation: str, pins: list[int]) -> Any:
         options = self.options
@@ -594,26 +674,32 @@ class Runner:
             previous, self.log_start = self.log_start, self.run.recorder.lines
             if step["do"] == "expect_log":
                 self.log_start = previous
-            problems, reason = blocked, ""
+            problems, reason, outcome = blocked, "", "blocked"
             try:
                 if started >= self.deadline:
                     raise Failed("the time of the scenario ended before this step")
-                getattr(self, f"do_{step['do']}")(resolve(step, self.value), entry["details"])
+                resolved = resolve(step, self.value)
+                if self.device is not None and STEPS[step["do"]].operation not in {"", *lab.READ_OPERATIONS}:
+                    # A grant, a pin, or the lease can have changed since the start.
+                    self.authorize(resolved)
+                getattr(self, f"do_{step['do']}")(resolved, entry["details"])
                 self.check_program()
+                if time.monotonic() >= self.deadline:
+                    raise Failed("the time of the scenario ended during this step")
                 entry["evidence"] = self.evidence(step["do"])
             except (Refused, Invalid, fixtures.FixtureError, OSError) as error:
                 reason = str(error)
             except Failed as error:
-                problems, reason = failed, str(error)
+                problems, reason, outcome = failed, str(error), "fail"
             except ClientError as error:
-                problems, reason = failed, f"the device did not complete the request: {error}"
+                problems, reason, outcome = failed, f"the device did not complete the request: {error}", "fail"
             except KeyboardInterrupt:
                 entry["result"] = "blocked"
                 raise
             finally:
                 entry["seconds"] = round(time.monotonic() - started, 1)
             if reason:
-                entry["result"] = "fail" if problems is failed else "blocked"
+                entry["result"] = outcome
                 entry["reason"] = self.run.redactor.text(reason)
                 problems.append(f"{label}: {reason}")
                 if not cleanup:
@@ -633,15 +719,16 @@ class Runner:
         """Undo everything this run started. Each part runs even if another one fails."""
         self.deadline = time.monotonic() + CLEANUP_SECONDS
         problems: list[str] = []
-        if self.session is not None:
-            self.play(self.cleanup_steps, problems, problems, cleanup=True)
 
         def attempt(action: Callable[[], Any]) -> None:
             try:
                 action()
-            except (Refused, Failed, ClientError, fixtures.FixtureError, OSError, ValueError) as error:
-                problems.append(str(error))
+            except Exception as error:  # noqa: BLE001 - the parts that follow have to run after any error
+                problems.append(str(error) or type(error).__name__)
 
+        # Without any of these, the run ended before there was something to undo.
+        if self.session is not None or self.touched or self.fixtures:
+            attempt(lambda: self.play(self.cleanup_steps, problems, problems, cleanup=True))
         attempt(self.disconnect)
         for item in self.fixtures.values():
             attempt(lambda item=item: fixtures.stop(item["id"], self.owner))  # type: ignore[misc]
@@ -692,6 +779,11 @@ class Runner:
             raise Refused("no firmware is running yet: a deploy step must come first")
         return self.session
 
+    def fixture(self, name: str) -> dict[str, Any]:
+        if name not in self.fixtures:
+            raise Refused(f"fixture {name} is not running")
+        return self.fixtures[name]
+
     def connect(self, transport: Any) -> None:
         client = CiotClient(transport, self.protocol, ciot_control.REQUEST_SECONDS)
         client.redactor = self.run.redactor
@@ -729,7 +821,9 @@ class Runner:
     def program_board(self, operation: str, details: dict[str, Any]) -> None:
         assert self.options.device_id is not None
         self.disconnect()
-        summary = self.services.operate(operation, self.options.device_id, self.owner, manifest_path(self.options.target))
+        summary = self.services.operate(
+            operation, self.options.device_id, self.owner, self.serial_profile, manifest_path(self.options.target)
+        )
         details["bundle"] = summary.get("bundle", "")
         if summary["result"] != "pass":
             error = Failed if summary["result"] == "fail" else Refused
@@ -808,7 +902,9 @@ class Runner:
 
         def attempt() -> str:
             try:
-                self.run.recorder.requested_boots += 1
+                if not session.opened and session.client.transport.kind == "uart":
+                    # Opening the port can restart the board.
+                    self.run.recorder.requested_boots += 1
                 session.wait(0)
             except ClientError as error:
                 return f"the firmware does not answer: {error}"
@@ -832,6 +928,9 @@ class Runner:
 
     def do_send(self, step: dict[str, Any], details: dict[str, Any]) -> None:
         self.touched = True
+        if step["iface"] in ("OTA", "DFU"):
+            # The update ends with a restart.
+            self.run.recorder.requested_boots += 1
         message = fill(self.protocol.MsgData(), {step["iface"].lower(): step["data"]})
         with self.client_for(step) as self.other:
             if complaint := self.request(step, message, step.get("seconds", REQUEST_SECONDS), details):
@@ -844,7 +943,7 @@ class Runner:
         if not via:
             yield None
             return
-        fixture = self.fixtures[via["fixture"]]
+        fixture = self.fixture(via["fixture"])
         transport = MqttTransport(fixture["bind"], via["pub"], via["sub"], fixture["port"])
         client = CiotClient(transport, self.protocol, REQUEST_SECONDS)
         client.redactor = self.run.redactor
@@ -992,10 +1091,10 @@ class Runner:
         return images[0]
 
     def do_fixture_set(self, step: dict[str, Any], details: dict[str, Any]) -> None:
-        fixtures.change(self.fixtures[step["id"]]["id"], self.owner, step.get("online"), step.get("faults"))
+        fixtures.change(self.fixture(step["id"])["id"], self.owner, step.get("online"), step.get("faults"))
 
     def do_fixture_events(self, step: dict[str, Any], details: dict[str, Any]) -> None:
-        path = Path(self.fixtures[step["id"]]["events_file"])
+        path = Path(self.fixture(step["id"])["events_file"])
         where = {"event": step["event"], **step.get("where", {})}
         low, high = step.get("min", 0), step.get("max")
 
@@ -1040,4 +1139,7 @@ def run_scenario(scenario: dict[str, Any], options: Options, services: Services)
                     return {"result": "blocked", "reasons": reasons, **head}
                 return runner.execute()
     except Refused as error:
-        return {**refused(str(error)), **head}
+        return {**refused("scenario", f"{scenario['name']}-{name}", str(error), services.known), **head}
+    except OSError as error:
+        # For example, another run holds the lock. The evidence folder may be the part that does not work.
+        return {"result": "blocked", "reasons": [str(error)], **head}

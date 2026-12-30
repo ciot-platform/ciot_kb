@@ -35,7 +35,14 @@ There is no TLS, so HTTPS and certificate checks are not covered.
 
 The broker supports MQTT 3.1.1 with QoS 0 and 1, retained messages, wildcards, last will, and keep-alive. It accepts QoS 2 messages and delivers them with QoS 1. It keeps no session after a disconnect, and does not send unacknowledged messages again. It is a test peer, not a reference: use a full broker, saved as an endpoint, for conformance or persistent sessions.
 
-`--pause` closes the port and all connections, and `--resume` opens the same port again: use them for reconnection tests. With the fault `mute`, the broker stays connected but answers nothing, not even a ping.
+`--pause` closes the port and all connections, and `--resume` opens the same port again: use them for reconnection tests.
+
+| Fault | Effect |
+|---|---|
+| `mute` | Stays connected but sends nothing: no answers, no messages, and no CONNACK to new clients |
+| `hold` | Does not close the connection of a client that said goodbye, until the fault ends or the broker pauses |
+
+The `disconnect` event tells in `closed_by` whether the `client` or the `broker` closed the connection first.
 
 To require a login, set `CIOT_TEST_MQTT_USERNAME` and `CIOT_TEST_MQTT_PASSWORD` before `start`. They are not written to any file.
 

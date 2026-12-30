@@ -29,24 +29,37 @@ LOOPBACK = ("127.0.0.1", "localhost", "::1")
 HOST_PINS = range(64)
 MAX_PINS = 16
 REQUEST_SECONDS, CONNECT_SECONDS, RESTART_SECONDS = 2.0, 10, 30
+# The lease must not end during an action: the longest ones are a restart, and setting all pins one by one.
+ACTION_SECONDS = 120
 BLINK_MS = 500
 # Reset reason after a restart by software: esp_reset_reason() on ESP chips, RESETREAS on nRF52.
 ESP_SOFTWARE_RESET, NRF_SOFTWARE_RESET = 3, 4
 OPERATIONS = {"configure": "gpio", "set": "gpio", "read": "read", "restart": "reset"}
+HOST_RESTART = "host programs do not come back after a SYS restart; run them again instead"
 
 
 def board_transport(
     operation: str, device_id: str, owner: str | None, kind: str, profile: str | None, pins: list[int]
 ) -> tuple[dict[str, Any], Transport]:
-    """Return the device and an unopened transport, only if this session may run the operation."""
-    state = lab.load_state(lab.state_path())
-    device = state["devices"].get(device_id, {})
-    serial = device.get("profiles", {}).get(profile or "runtime", {}).get("serial", {}) if kind == "uart" else {}
-    if refusal := lab.device_refusal(state, device_id, operation, owner, serial.get("port"), pins):
-        raise Refused(refusal[1])
-    lease = lab.active_lease(state, device_id)
-    if operation not in lab.READ_OPERATIONS and (not lease or lease["owner"] != owner):
-        raise Refused(f"device {device_id} is not leased by this session; run acquire-lease first")
+    """Return the device and an unopened transport, only if this session may run the operation.
+
+    The lease is extended over an operation that changes something.
+    """
+    path = lab.state_path()
+    with lab.state_lock(path):
+        state = lab.load_state(path)
+        device = state["devices"].get(device_id, {})
+        serial = device.get("profiles", {}).get(profile or "runtime", {}).get("serial", {}) if kind == "uart" else {}
+        if refusal := lab.device_refusal(state, device_id, operation, owner, serial.get("port"), pins):
+            raise Refused(refusal[1])
+        if operation == "reset" and device["target"] in lab.HOST_TARGETS:
+            raise Refused(HOST_RESTART)
+        if operation not in lab.READ_OPERATIONS:
+            lease = lab.active_lease(state, device_id)
+            if not lease or lease["owner"] != owner:
+                raise Refused(f"device {device_id} is not leased by this session; run acquire-lease first")
+            lease["expires_at"] = max(lease["expires_at"], int(time.time()) + ACTION_SECONDS)
+            lab.save_state(path, state)
     if kind == "uart":
         if not serial.get("port"):
             raise Refused(f"device {device_id} has no saved serial profile {profile or 'runtime'}")
@@ -58,8 +71,8 @@ def board_transport(
     ]
     if len(found) != 1:
         raise Refused(f"device {device_id} has {len(found)} matching http endpoints; save one, or select it with --profile")
-    path = found[0].get("path", "")
-    return device, HttpTransport(f"http://{found[0]['host']}:{found[0].get('port') or 80}/{path.lstrip('/')}")
+    route = found[0].get("path", "")
+    return device, HttpTransport(f"http://{found[0]['host']}:{found[0].get('port') or 80}/{route.lstrip('/')}")
 
 
 class Session:
@@ -136,24 +149,24 @@ class Session:
 
     def check_identity(self, info: Any) -> None:
         # Older firmware and older protobufs have neither field.
-        reported = getattr(info, "device_id", b"").hex(":")
+        number = getattr(info, "device_id", b"")
         self.run.details["firmware"] = {
             "hw_name": info.hw_name,
             "build_id": getattr(info, "build_id", ""),
-            "device_id": reported,
+            "device_id": number.hex(":"),
         }
         hardware = enum_name(self.client.protocol, "SysHw", info.hw_type, "SYS_HW_")
-        if self.device is None:
+        if self.device is None or self.device["target"] in lab.HOST_TARGETS:
             if hardware not in ("win32", "linux"):
                 raise Refused(f"the program at this address reports the hardware {hardware}, not a host")
             return
-        if self.device["target"] not in ESP_TARGETS:
-            return
-        known = self.device.get("hardware_id", "").removeprefix("mac-")
-        if reported and known and reported != known:
+        # The nRF52 firmware sends its two number words with the lowest byte first.
+        reported = f"mac-{number.hex(':')}" if self.device["target"] in ESP_TARGETS else f"nrf-{number[::-1].hex()}"
+        known = self.device.get("hardware_id", "")
+        if number and known and reported != known:
             raise Refused("the board that answers is not the registered one")
         # The USB identity was checked for a serial port, but a network address can move to another board.
-        if self.client.transport.kind != "uart" and not (reported and known):
+        if self.client.transport.kind != "uart" and not (number and known):
             raise Refused(
                 "the board at this address cannot be identified: it needs firmware that reports device_id, "
                 "and a hardware_id recorded by flash or reset"
@@ -225,7 +238,7 @@ def restart(session: Session) -> None:
 
     before = session.run.details["before"] = status()
     session.client.take_logs()
-    boots = session.run.recorder.boots
+    boundary = session.run.recorder.boundary()
     try:
         session.ask(sys_iface, {"sys": {"request": {"cmd": "SYS_REQ_CMD_RESTART"}}})
     except DeviceBusy:
@@ -244,7 +257,7 @@ def restart(session: Session) -> None:
             if time.monotonic() >= deadline:
                 raise Failed(f"the board did not answer within {RESTART_SECONDS} s after the restart request: {error}") from error
             continue
-        if after != before or session.run.recorder.boots > boots:
+        if after != before or session.run.recorder.booted_after(boundary):
             if after["reset_reason"] != expected:
                 raise Failed(f"the board restarted with reset reason {after['reset_reason']}, not by software")
             return
@@ -267,6 +280,27 @@ def control(
 ) -> dict[str, Any]:
     """Run one action on a registered board, or on a host program when there is no device ID."""
     pins = pins or {}
+    known = list(known)
+    name = lab.validate_name(device_id, "device id") if device_id is not None else "host"
+    # The checks come after the lock: an operation that ran meanwhile can have changed what is allowed.
+    with lab.state_lock(lab.state_path().parent / "locks" / name):
+        return locked_control(action, device_id, owner, protocol, known, pins, kind, profile, url, blink_ms)
+
+
+def locked_control(
+    action: str,
+    device_id: str | None,
+    owner: str | None,
+    protocol: Any,
+    known: list[str],
+    pins: dict[int, Any],
+    kind: str,
+    profile: str | None,
+    url: str,
+    blink_ms: int,
+) -> dict[str, Any]:
+    name = device_id or "host"
+    bundle = action if action == "restart" else f"gpio-{action}"
     device = None
     try:
         if len(pins) > MAX_PINS:
@@ -274,7 +308,7 @@ def control(
         if device_id is not None:
             device, transport = board_transport(OPERATIONS[action], device_id, owner, kind, profile, sorted(pins))
         elif action == "restart":
-            raise Refused("host programs do not come back after a SYS restart; run them again instead")
+            raise Refused(HOST_RESTART)
         elif urllib.parse.urlsplit(url).hostname not in LOOPBACK:
             raise Refused("a host program must be on this computer; register a board to use it")
         elif outside := [str(pin) for pin in sorted(pins) if pin not in HOST_PINS]:
@@ -282,7 +316,7 @@ def control(
         else:
             transport = HttpTransport(url)
     except Refused as error:
-        return refused(str(error))
+        return refused(bundle, name, str(error), known)
     # The nRF52 driver of ciot_c also keeps the states in memory and does not drive the pins.
     simulated = action != "restart" and (device is None or device["target"] not in ESP_TARGETS)
     details: dict[str, Any] = {
@@ -291,36 +325,34 @@ def control(
         "transport": transport.kind,
         "device": {"id": device_id, "target": device["target"], "board": device["board"]} if device else None,
     }
-    name = device_id or "host"
-    with lab.state_lock(lab.state_path().parent / "locks" / name):
-        client = CiotClient(transport, protocol, REQUEST_SECONDS)
-        for value in known:
-            client.redactor.learn_value(value)
-        run = Run(action if action == "restart" else f"gpio-{action}", name, client.redactor, [], details)
-        session = Session(client, run, device)
-        failed: list[str] = []
-        blocked: list[str] = []
-        connected = False
-        try:
-            session.wait(CONNECT_SECONDS)
-            connected = True
-            if action == "configure":
-                configure(session, pins, blink_ms)
-            elif action == "set":
-                set_states(session, pins)
-            elif action == "read":
-                details["pins"] = session.pins()
-            else:
-                restart(session)
-        except Refused as error:
-            blocked.append(str(error))
-        except Failed as error:
-            failed.append(str(error))
-        except ClientError as error:
-            # Before the first answer, nothing is known about the firmware.
-            (failed if connected else blocked).append(f"the device did not complete the request: {error}")
-        except KeyboardInterrupt:
-            blocked.append("the action was interrupted")
-        finally:
-            session.close()
-        return run.finish(failed, blocked)
+    client = CiotClient(transport, protocol, REQUEST_SECONDS)
+    for value in known:
+        client.redactor.learn_value(value)
+    run = Run(bundle, name, client.redactor, [], details)
+    session = Session(client, run, device)
+    failed: list[str] = []
+    blocked: list[str] = []
+    connected = False
+    try:
+        session.wait(CONNECT_SECONDS)
+        connected = True
+        if action == "configure":
+            configure(session, pins, blink_ms)
+        elif action == "set":
+            set_states(session, pins)
+        elif action == "read":
+            details["pins"] = session.pins()
+        else:
+            restart(session)
+    except Refused as error:
+        blocked.append(str(error))
+    except Failed as error:
+        failed.append(str(error))
+    except ClientError as error:
+        # Before the first answer, nothing is known about the firmware.
+        (failed if connected else blocked).append(f"the device did not complete the request: {error}")
+    except KeyboardInterrupt:
+        blocked.append("the action was interrupted")
+    finally:
+        session.close()
+    return run.finish(failed, blocked)
