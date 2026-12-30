@@ -824,10 +824,16 @@ def probe_esp(args: argparse.Namespace) -> int:
         print("ESP bootloader probing toggles reset/boot lines and requires --allow-reset after explicit confirmation.", file=sys.stderr)
         return 4
     state = load_state(state_path())
+    # A port of an unregistered board has nothing to check yet: probing it is part of the registration.
     for port in discover_ports():
-        if port_matches_path(port, args.port) and (owner := protected_port_owner(state, port)):
-            print(f"BLOCKED: port {args.port} belongs to protected device {owner[0]}.", file=sys.stderr)
-            return 4
+        if not port_matches_path(port, args.port):
+            continue
+        for device_id, device in state["devices"].items():
+            if not device_port_matches(device, port):
+                continue
+            if refusal := device_refusal(state, device_id, "reset", args.owner, args.port, []):
+                print(refusal[1], file=sys.stderr)
+                return refusal[0]
     command = find_esptool()
     if not command:
         print("esptool is unavailable; run preflight and install/configure ESP-IDF tooling first.", file=sys.stderr)
@@ -998,6 +1004,7 @@ def parser() -> argparse.ArgumentParser:
     probe.add_argument("--port", required=True)
     probe.add_argument("--baud", type=int, default=115200)
     probe.add_argument("--allow-reset", action="store_true")
+    probe.add_argument("--owner", help="lease owner of the calling session, for a registered board")
     probe.set_defaults(handler=probe_esp)
     return result
 
