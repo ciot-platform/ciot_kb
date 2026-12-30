@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,7 @@ class BuildTestCase(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         self.source = self.root / "ciot_c"
         self.write("include/ciot.h", "#define CIOT_VER 1,2,3,4\n")
+        subprocess.run(["git", "init", "-q", str(self.source)], check=True)
         environment = mock.patch.dict(os.environ, {"CIOT_KB_STATE_PATH": str(self.root / "state" / "state.json")})
         environment.start()
         self.addCleanup(environment.stop)
@@ -106,6 +108,12 @@ class HostBuildTests(BuildTestCase):
         self.assertEqual(manifest["result"], "fail")
         self.assertIn("changed during the build", manifest["reasons"][0])
 
+    def test_host_builds_do_not_see_the_idf(self) -> None:
+        self.settings()
+        self.write("CMakeLists.txt", CMAKE + "\nif(DEFINED ENV{IDF_PATH})\n  message(FATAL_ERROR idf)\nendif()\n")
+        with mock.patch.dict(os.environ, {"IDF_PATH": "somewhere"}):
+            self.assertEqual(self.build(HOST, self.tools)["result"], "pass")
+
 
 class FirmwareBuildTests(BuildTestCase):
     def setUp(self) -> None:
@@ -115,8 +123,10 @@ class FirmwareBuildTests(BuildTestCase):
         self.tools = {"esp_idf": [idf]}
         self.commands = []
 
-    def fake_idf(self, chip, files=("bootloader.bin", "app.bin", "app.elf"), generated=""):
+    def fake_idf(self, chip, files=("bootloader.bin", "app.bin", "app.elf"), generated="", edit=None):
         def run(builder, _step, command, cwd=None):
+            if edit:
+                self.write(edit, "changed while building")
             self.commands.append((command, dict(builder.environment)))
             builder.build.mkdir()
             for name in files:
@@ -142,6 +152,19 @@ class FirmwareBuildTests(BuildTestCase):
         self.assertFalse(manifest["configuration"]["derived_for_target"])
         self.assertNotIn("MSYSTEM", self.commands[0][1])
         self.assertNotIn(str(self.config), " ".join(self.commands[0][0]))
+
+    def test_another_edit_of_a_dirty_checkout_fails_the_build(self) -> None:
+        self.write(".gitignore", "sdkconfig\nignored\n")
+        dirty = {**self.repository(), "dirty": True}
+        for name, result in (("src/new.c", "fail"), ("examples/esp32/sdkconfig", "fail"), ("ignored", "pass")):
+            with self.subTest(name), self.fake_idf("esp32", edit=name):
+                self.config.write_text('CONFIG_IDF_TARGET="esp32"\n', encoding="utf-8")
+                manifest = self.build("esp32", self.tools, repository=lambda: dirty)
+                self.assertEqual(manifest["result"], result)
+
+    def test_similar_configuration_names_do_not_share_a_folder(self) -> None:
+        names = {ciot_build.output_name("esp32", "examples/esp32", name) for name in ("sdkconfig.eth", "sdkconfig-eth", None)}
+        self.assertEqual(len(names), 3)
 
     def test_other_chip_starts_from_the_project_settings_only(self) -> None:
         with self.fake_idf("esp32s3"):
