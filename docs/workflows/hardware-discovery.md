@@ -29,7 +29,7 @@ The safe stage does not reset, boot, erase, program, update, or save a serial se
 
 ## Protocol verification
 
-ESP bootloader identification is stronger than a common CH340/CP210 VID/PID inference. The `probe-esp` command requires `--allow-reset` because esptool temporarily toggles boot/reset lines. Use it only after explicit user approval for the probe. It reads chip identity and does not flash or erase firmware.
+ESP bootloader identification is stronger than a common CH340/CP210 VID/PID inference. The `probe-esp` command requires `--allow-reset` because esptool temporarily toggles boot/reset lines. Use it only after explicit user approval for the probe, or when the board is registered. For a registered board the command applies the same checks as `check-device --operation reset`: protection, enabled state, grant, lease (`--owner`), and port identity. It reads chip identity and does not flash or erase firmware.
 
 A successful response changes that port's confidence to `deterministic`. A busy port, timeout, or failed connection remains `unverified` or inferred; it is not reassigned automatically.
 

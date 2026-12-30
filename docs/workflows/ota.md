@@ -16,13 +16,13 @@ This workflow applies to an implemented OTA backend, primarily ESP32 in the MVP.
 - the firmware artifact is trusted and compatible with the target and partition layout;
 - the URL is reachable from the target, not only from the host;
 - sufficient storage/partition space exists;
-- the operation is explicitly confirmed;
+- `check-device --operation ota` allows the selected device;
 - a rollback/recovery plan exists before changing the running firmware.
 
 ## Procedure
 
 1. Record the current device and Core info, including current version.
-2. Confirm the target, artifact, URL, and restart policy with the user.
+2. Verify the target, artifact, URL, and restart policy against the task; ask the user only when one of them is ambiguous.
 3. Start OTA through CIOT Core/interface request.
 4. Observe state, bytes, errors, and terminal events using the current OTA protocol.
 5. Do not start another update while the OTA interface is active.

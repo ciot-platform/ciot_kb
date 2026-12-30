@@ -44,7 +44,11 @@ Do not infer support from the existence of a public header alone. Confirm the pl
 
 ## Serial-port rule
 
-The real serial port is local state outside Git. Ask once per host/target/profile only when no saved value exists. There is no default and no fallback. Reconfigure only on explicit request.
+The real serial port is local state outside Git. Ask once per device and profile, or per host target and profile, only when no saved value exists. There is no default and no fallback. Reconfigure only on explicit request.
+
+## Autonomy rule
+
+State-changing hardware operations are authorized by a per-device autonomy grant that the user confirmed once, not by a confirmation for each operation. Protection, disabled state, and another session's lease override every grant. Irreversible operations are never authorized. See [lab protection](workflows/lab-protection.md).
 
 ## Secrets and sensitive data
 
@@ -55,5 +59,5 @@ Never store credentials, tokens, private certificates, Wi-Fi keys, MQTT password
 - Is the text in English?
 - Is every changing definition indexed rather than copied?
 - Does the capability state match current source and validation?
-- Are all destructive actions explicit?
+- Is every state-changing action gated by `check-device`?
 - Is there any serial port, credential, secret, or Prodaq-specific detail?
