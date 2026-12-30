@@ -39,7 +39,9 @@ class ResourceTests(unittest.TestCase):
             "gnu_arm", "nrf5_sdk_17", "nrfjprog", "jlink",
         )
         tools = {name: found() for name in names}
-        tools["esp_idf"] = [{"path": "/idf", "version": "5.4.3", "selected": True}]
+        tools["esp_idf"] = [
+            {"path": "/idf", "version": "5.4.3", "selected": True, "python": sys.executable, "compilers": ["esp32", "esp32s3"]}
+        ]
         tools["python_packages"] = {"protobuf": "7", "pyserial": "3.5", "paho-mqtt": "2.1"}
         repo = {"path": str(self.repo), "branch": "develop", "commit": "abc", "dirty": False}
         values = {
@@ -136,6 +138,22 @@ class ResourceTests(unittest.TestCase):
         board["profiles"]["runtime"]["serial"]["port"] = "PORT2"
         report = self.report({"esp": board})["devices"]["esp"]
         self.assertIn("PORT2", self.blocked(report["transports"]["uart"]))
+        for operation in ("flash", "monitor"):
+            self.assertIn("PORT2", self.blocked(report["operations"][operation]))
+        board["profiles"] = {}
+        report = self.report({"esp": board})["devices"]["esp"]
+        for operation in ("flash", "monitor"):
+            self.assertIn("no runtime serial profile", self.blocked(report["operations"][operation]))
+
+    def test_incomplete_esp_idf_cannot_build(self) -> None:
+        context = self.context()
+        idf = context.tools["esp_idf"][0]
+        idf["compilers"] = ["esp32"]
+        targets = self.report({}, context)["targets"]
+        self.assertEqual(targets["esp32"]["build"], {"status": "runnable"})
+        self.assertIn("no compiler for esp32s3", self.blocked(targets["esp32s3"]["build"]))
+        idf["python"] = str(self.repo / "missing")
+        self.assertIn("Python environment", self.blocked(self.report({}, context)["targets"]["esp32"]["build"]))
 
     def test_targets_name_what_is_missing(self) -> None:
         context = self.context()
@@ -216,6 +234,26 @@ class DetectionTests(unittest.TestCase):
             os.environ.pop("ESP8266_RTOS_SDK_PATH", None)
             self.assertEqual(ciot_lab.find_idf([]), [])
             self.assertEqual(ciot_lab.find_esp8266_sdk(), str(sdk))
+
+    def test_compilers_are_found_in_both_folder_layouts(self) -> None:
+        for name, parent in (("eim", self.root / "eim"), ("classic", self.root / "classic" / "tools")):
+            tools = parent / "xtensa-esp-elf" / "esp-14.2.0" / "xtensa-esp-elf" / "bin"
+            tools.mkdir(parents=True)
+            (tools / "xtensa-esp32-elf-gcc").touch()
+            (tools / "xtensa-esp32s3-elf-gcc-ar").touch()
+            with mock.patch.object(local_state, "command_path", return_value=""):
+                self.assertEqual(ciot_lab.idf_compilers(str(self.root / name)), ["esp32"])
+
+    def test_python_without_esptool_is_skipped(self) -> None:
+        entries = [{"python": sys.executable}, {"python": str(self.root / "gone")}, {"python": __file__}]
+
+        def output(command: list[str]) -> str:
+            return "esptool 4.8" if command[0] == __file__ else ""
+
+        with mock.patch.object(local_state, "find_esptool", return_value=None):
+            with mock.patch.object(ciot_lab, "command_output", output):
+                self.assertEqual(ciot_lab.find_esptool(entries), [__file__, "-m", "esptool"])
+                self.assertIsNone(ciot_lab.find_esptool(entries[:2]))
 
     def test_java_jlink_is_not_the_segger_tool(self) -> None:
         paths = {"JLink.exe": r"C:\Program Files\Java\bin\jlink.exe"}
