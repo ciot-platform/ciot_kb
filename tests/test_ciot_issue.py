@@ -28,7 +28,9 @@ SCENARIOS = {
     "core-read": {"sha256": "s1", "targets": ["windows", "esp32"], "covers": "Core answers."},
     "mqtt-publish": {
         "sha256": "s2", "targets": ["esp32"], "covers": "MQTT answers.",
-        "known_issues": [{"issue": "ciot-platform/ciot_c#1", "targets": ["esp32"], "effect": "It stops."}],
+        "known_issues": [
+            {"issue": "ciot-platform/ciot_c#1", "targets": ["esp32"], "effect": "It stops.", "seen": r"^step 5 \(read\): stopped"},
+        ],
     },
 }
 
@@ -42,7 +44,6 @@ class FakeGithub:
         self.issues: list[dict] = []
         self.checks: list[dict] = []
         self.writes: list[tuple[str, str, dict]] = []
-        self.before_read = lambda: None
 
     def __call__(self, method: str, path: str, payload: dict | None = None):
         if method == "GET":
@@ -54,11 +55,8 @@ class FakeGithub:
         if "/comments/" in path:
             self.comments[0]["body"] = payload["body"]
             return self.comments[0]
-        if path.endswith("/comments"):
-            self.comments.append({"id": 9, "user": {"login": "lab"}, "html_url": "https://github.com/c", **payload})
-            return self.comments[-1]
-        self.issue["body"] = payload["body"]
-        return self.issue
+        self.comments.append({"id": 9, "user": {"login": "lab"}, "html_url": "https://github.com/c", **payload})
+        return self.comments[-1]
 
     def get(self, path: str, full: str):
         if path == "user":
@@ -69,7 +67,6 @@ class FakeGithub:
             return self.comments
         if path.endswith("/issues"):
             return self.issues
-        self.before_read()
         return dict(self.issue)
 
 
@@ -126,6 +123,26 @@ class PlanTests(IssueCase):
             ],
         )
 
+    def test_every_line_of_an_item_belongs_to_it(self) -> None:
+        body = (
+            "- [ ] MQTT works\n  on Windows\nand Linux.\n\n  - with TLS\n  ```\n  - [ ] text\n  ```\n"
+            "- [ ] Next\n- plain\n  more\n- [ ] Last\n\nA paragraph.\n"
+        )
+        self.assertEqual(
+            [item["text"] for item in tool.checklist(body)],
+            ["MQTT works on Windows and Linux. - with TLS ``` - [ ] text ```", "Next", "Last"],
+        )
+
+    def test_a_changed_continuation_needs_a_new_classification(self) -> None:
+        self.github.issue["body"] = "- [ ] Core works\n  on Windows.\n"
+        plan = tool.make_plan(tool.Github(self.github), "ciot-platform/ciot_c", 7, COMMIT)
+        plan["items"][0]["needs"] = [CORE]
+        self.write(plan)
+        self.record()
+        self.assertEqual(self.report()["items"][0]["result"], "pass")
+        self.github.issue["body"] = "- [ ] Core works\n  on Windows and ESP32.\n"
+        self.assertEqual(self.report()["items"][0]["result"], "blocked")
+
     def test_repository_and_author_are_checked(self) -> None:
         with self.assertRaisesRegex(ValueError, "allowed repositories"):
             tool.parse_reference("someone/else#1")
@@ -151,6 +168,22 @@ class PlanTests(IssueCase):
                 self.plan(core=values)
                 with self.assertRaisesRegex(ValueError, text):
                     self.report()
+
+
+class PatternTests(unittest.TestCase):
+    def test_patterns_match_the_recorded_failures_only(self) -> None:
+        recorded = {
+            "core-busy-host": "step 3 (burst): unexpected answers: TimeoutError",
+            "mqtt-reconfigure": "step 15 (read): status.state is MQTT_CLIENT_STATE_DISCONNECTED, expected MQTT_CLIENT_STATE_CONNECTED after 5 s",
+            "mqtt-reconnect": "step 9 (read): status.state is MQTT_CLIENT_STATE_DISCONNECTED, expected MQTT_CLIENT_STATE_CONNECTED after 45 s",
+        }
+        for name, reason in recorded.items():
+            with self.subTest(name):
+                known = json.loads((ROOT / "scenarios" / f"{name}.json").read_text(encoding="utf-8"))["known_issues"]
+                patterns = [entry["seen"] for entry in known if "windows" in entry["targets"]]
+                self.assertRegex(reason, patterns[0])
+                self.assertNotRegex("step 2 (deploy): the program ended with 1", patterns[0])
+                self.assertNotRegex("step 3 (burst): unexpected answers: HTTP 500, TimeoutError", patterns[0])
 
 
 class EvidenceTests(IssueCase):
@@ -204,34 +237,19 @@ class EvidenceTests(IssueCase):
 
 
 class PublishTests(IssueCase):
-    def test_only_passing_items_are_ticked_and_the_report_is_updated(self) -> None:
+    def test_ticks_are_proposed_and_the_report_is_updated(self) -> None:
         self.plan(core={"needs": [CORE]}, owner={"human": "The owner decides."})
         self.record()
         first = self.report(publish=True)
-        self.assertEqual(first["published"]["ticked"], ["Core works"])
-        self.assertEqual(self.github.issue["body"], BODY.replace("[ ] Core", "[x] Core"))
+        self.assertEqual(first["published"]["to_tick"], ["Core works"])
+        self.assertIn("Ready to be ticked: 1.", self.github.comments[0]["body"])
+        self.assertEqual(self.github.issue["body"], BODY)
+        self.github.issue["body"] = BODY.replace("[ ] Core", "[x] Core")
         second = self.report(publish=True)
         self.assertTrue(second["published"]["updated"])
-        self.assertEqual(second["published"]["ticked"], [])
+        self.assertEqual(second["published"]["to_tick"], [])
         self.assertEqual(len(self.github.comments), 1)
-
-    def test_an_edit_during_the_run_is_kept(self) -> None:
-        self.plan(core={"needs": [CORE]}, mqtt={"needs": ["scenario:core-read@esp32"]})
-        self.record()
-        self.record(target="esp32")
-        reads = []
-
-        def edit() -> None:
-            reads.append(1)
-            if len(reads) == 2:
-                self.github.issue["body"] = BODY.replace("MQTT works", "MQTT works with TLS") + "A new line\r\n"
-
-        self.github.before_read = edit
-        self.report(publish=True)
-        body = self.github.issue["body"]
-        self.assertIn("[x] Core works", body)
-        self.assertIn("[ ] MQTT works with TLS", body)
-        self.assertTrue(body.endswith("A new line\r\n"))
+        self.assertFalse([path for _, path, _ in self.github.writes if path.endswith("/issues/7")])
 
     def test_the_comment_of_someone_else_is_not_replaced(self) -> None:
         self.plan(core={"needs": [CORE]})
@@ -260,12 +278,47 @@ class PublishTests(IssueCase):
         )
         for _ in range(2):
             self.record("fail")
-            self.record("fail", "mqtt-publish", "esp32")
+            self.record("fail", "mqtt-publish", "esp32", reasons=["step 5 (read): stopped after 5 s"])
         report = self.report(publish=True)
         self.assertEqual(
             [defect["issue"] for defect in report["defects"]], ["ciot-platform/ciot_c#89", "ciot-platform/ciot_c#1"]
         )
         self.assertEqual(self.github.issues, [])
+
+    def test_another_failure_of_a_scenario_with_a_known_issue_is_filed(self) -> None:
+        self.plan(mqtt={"needs": ["scenario:mqtt-publish@esp32"]})
+        known = "step 5 (read): stopped after 5 s"
+        self.record("fail", "mqtt-publish", "esp32", reasons=[known])
+        self.record("fail", "mqtt-publish", "esp32", reasons=["step 2 (deploy): no answer"])
+        found = self.report()["defects"]
+        self.assertEqual([(defect["step"], defect["issue"]) for defect in found][1:], [("step 5 (read)", "ciot-platform/ciot_c#1")])
+        self.assertIn("seen once", found[0]["why"])
+        self.record("fail", "mqtt-publish", "esp32", reasons=["step 2 (deploy): no answer", known])
+        for _ in range(2):
+            self.report(publish=True)
+        self.assertEqual([issue["title"] for issue in self.github.issues], ["lab: mqtt-publish fails on esp32 at step 2 (deploy)"])
+        self.assertIn("Failed this way in 2 of 3 runs", self.github.issues[0]["body"])
+
+    def test_a_crash_is_never_a_known_issue(self) -> None:
+        self.plan(mqtt={"needs": ["scenario:mqtt-publish@esp32"]})
+        for _ in range(2):
+            self.record("fail", "mqtt-publish", "esp32", reasons=["step 5 (read): stopped"], faults=[{"kind": "panic"}])
+        self.assertEqual(self.report()["defects"][0]["action"], "file")
+
+    def test_device_ids_are_masked(self) -> None:
+        state = tool.lab.load_state(tool.lab.state_path())
+        state["devices"] = {"b1": {}}
+        self.plan(core={"needs": [CORE], "note": "b1 and old-board, but not b12"})
+        self.record("blocked", reasons=["device gone is protected"])
+        for index, values in enumerate(({"device": {"id": "old-board"}}, {"kind": "flash", "name": "gone"})):
+            path = self.folder / "runs" / f"20250101T00000{index}Z-old-{index:06x}"
+            path.mkdir()
+            (path / "summary.json").write_text(json.dumps({"result": "fail", "reasons": [], **values}), encoding="utf-8")
+        with mock.patch.object(tool.lab, "load_state", return_value=state):
+            self.report(publish=True)
+        text = self.github.comments[0]["body"]
+        self.assertIn("`device <device> is protected`", text)
+        self.assertIn("`<device> and <device>, but not b12`", text)
 
     def test_published_text_is_redacted(self) -> None:
         self.plan(core={"needs": [CORE]})
@@ -291,6 +344,7 @@ class PublishTests(IssueCase):
         github = tool.Github(self.github)
         for method, path, payload in (
             ("PATCH", "repos/ciot-platform/ciot_c/issues/7", {"state": "closed"}),
+            ("PATCH", "repos/ciot-platform/ciot_c/issues/7", {"body": "x"}),
             ("PATCH", "repos/ciot-platform/ciot_c/issues/7", {"body": "x", "state": "closed"}),
             ("PUT", "repos/ciot-platform/ciot_c/pulls/7/merge", {}),
             ("DELETE", "repos/ciot-platform/ciot_c/issues/comments/9", {}),

@@ -804,7 +804,7 @@ def parser() -> argparse.ArgumentParser:
     planner = issues.add_parser("plan", help="read the checklist and write the plan file to fill in")
     planner.add_argument("--commit", default="HEAD", help="ciot_c commit under validation")
     reporter = issues.add_parser("report", help="evaluate the plan; nothing is published without --publish")
-    reporter.add_argument("--publish", action="store_true", help="write the report, ticks, and new defects to GitHub")
+    reporter.add_argument("--publish", action="store_true", help="write the report and new defects to GitHub")
     for subparser in (planner, reporter):
         subparser.add_argument("--issue", required=True, metavar="OWNER/REPOSITORY#NUMBER")
         subparser.set_defaults(handler=issue)

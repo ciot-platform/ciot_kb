@@ -52,6 +52,8 @@ class ValidationTests(unittest.TestCase):
         self.assert_invalid(scenario(targets=["toaster"]), "targets must be")
         self.assert_invalid(scenario(timeout_seconds=0), "timeout_seconds")
         self.assert_invalid(scenario(known_issues=[{"issue": "x"}]), "known_issues")
+        broken = {"issue": "x", "targets": ["windows"], "effect": "y", "seen": "("}
+        self.assert_invalid(scenario(known_issues=[broken]), "regular expression")
 
     def test_only_known_steps_and_fields(self) -> None:
         for step, text in (

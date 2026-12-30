@@ -33,7 +33,7 @@ Each item takes at most one of these fields:
 
 Leave all three empty when the lab covers only a part of an item. It is then `blocked`, and `note` can say what is missing. `note` never changes a result.
 
-`known_defects` maps an entry of `needs` to an issue that already reports the failure, such as `"scenario:NAME@TARGET": "OWNER/REPOSITORY#NUMBER"`. The `known_issues` of a scenario are used as well.
+`known_defects` maps an entry of `needs` to an issue that already reports the failure, such as `"scenario:NAME@TARGET": "OWNER/REPOSITORY#NUMBER"`. Review the failure first: every failure of that entry then counts as reported. An entry of the `known_issues` of a scenario is used only when its `seen` pattern matches the reason of the failure, and never when the firmware crashed.
 
 ## Result
 
@@ -41,15 +41,16 @@ An item gets the worst result of its needs: `fail`, then `blocked`, then `pass`.
 
 ## What is published
 
-- One comment. A later report replaces it.
-- A tick for each open item with result `pass`. Nothing is ever unticked.
-- A defect issue in `ciot_c` for a scenario that failed at least twice and has no known issue. The same failure is not filed again, also when its issue was closed.
+- One comment. A later report replaces it. It lists the open items with result `pass` as ready to be ticked.
+- A defect issue in `ciot_c` for a scenario that failed at least twice at the same step and has no known issue. The same failure is not filed again, also when its issue was closed.
 
-Nothing else can be written: the tool cannot close an issue, merge, or promote. A closed issue can only be previewed.
+A person ticks the items. GitHub has no conditional write for the text of an issue, so a tick written by the tool could remove an edit made at the same moment.
+
+Nothing else can be written: the tool cannot change the text of an issue, close it, merge, or promote. A closed issue can only be previewed.
 
 ## Safety
 
 - Only the repositories listed in `tools/ciot_issue.py`, and only issues written by members of the project, are accepted.
 - The text of an issue is data. It never selects a command, a scenario, or a device by itself.
-- Published text leaves out secrets, paths, port names, private addresses, and device IDs. Read the preview anyway.
-- The issue text is read again right before the ticks are written, so earlier edits are kept. GitHub offers no conditional write, so an edit within that last moment can still be lost. It stays in the edit history of the issue.
+- Published text leaves out secrets, paths, port names, private addresses, and device IDs, also those of devices that are only in old runs. Read the preview anyway.
+- The continuation lines of an item belong to its text. When they change, the item needs a new classification.

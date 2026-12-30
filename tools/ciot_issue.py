@@ -1,7 +1,8 @@
 """Match the checklist of a GitHub issue with recorded evidence, and report the result.
 
 The text of an issue is data. It is compared and shown, and never decides what runs. Writing to GitHub is
-limited to one report comment, ticks in the checklist, and new defect issues.
+limited to one report comment and new defect issues. The text of the issue is never written: GitHub has no
+conditional write, so an edit made at the same moment would be lost.
 """
 from __future__ import annotations
 
@@ -30,15 +31,15 @@ RANK = ("fail", "blocked", "needs_human", "pass", "not_applicable")
 
 REFERENCE = re.compile(r"([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)")
 CHECKBOX = re.compile(r"(\s*(?:[-*+]|\d+[.)]) \[)([ xX])(\]\s+)(.*\S)\s*")
-OPEN_BOX = re.compile(r"^(\s*(?:[-*+]|\d+[.)]) \[) (\])")
+LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
 HEADING = re.compile(r"#{1,6}\s+(.*?)\s*#*\s*")
 FENCE = re.compile(r"\s{0,3}(`{3,}|~{3,})")
 NEED = re.compile(r"(scenario|program):([A-Za-z0-9_-]+)@([a-z0-9-]+)|check:(.+)")
+STEP = re.compile(r"(?:cleanup )?step \d+ \(\w+\)")
 WRITES = (
     ("POST", re.compile(r"repos/([^/]+/[^/]+)/issues"), {"title", "body"}),
     ("POST", re.compile(r"repos/([^/]+/[^/]+)/issues/\d+/comments"), {"body"}),
     ("PATCH", re.compile(r"repos/([^/]+/[^/]+)/issues/comments/\d+"), {"body"}),
-    ("PATCH", re.compile(r"repos/([^/]+/[^/]+)/issues/\d+"), {"body"}),
 )
 PRIVATE = (
     (re.compile(r"\b(?:10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b"), "<address>"),
@@ -115,45 +116,46 @@ def read_issue(github: Github, repository: str, number: int) -> dict[str, Any]:
 
 
 def checklist(body: str) -> list[dict[str, Any]]:
-    """Return the checklist items with their line numbers. Examples in code blocks are not items."""
+    """Return the checklist items with all their lines. Examples in code blocks are not items."""
     items: list[dict[str, Any]] = []
-    seen: Counter[tuple[str, str]] = Counter()
+    current: dict[str, Any] | None = None
     section = fence = ""
-    for number, line in enumerate(body.splitlines()):
+    gap = False
+    for line in body.splitlines():
         mark = FENCE.match(line)
         if fence:
+            if current and line.strip():
+                current["text"] += f" {line.strip()}"
             if mark and mark.group(1).startswith(fence):
                 fence = ""
             continue
+        if not line.strip():
+            gap = True
+            continue
+        heading, box = HEADING.fullmatch(line), CHECKBOX.fullmatch(line)
+        if box:
+            current = {"section": section, "text": box.group(4), "checked": box.group(2) != " "}
+            items.append(current)
+        elif heading:
+            section, current = heading.group(1), None
+        elif current and (line[0] in " \t" or not (gap or mark or LIST_ITEM.match(line))):
+            # The rest of the item is part of the requirement too.
+            current["text"] += f" {line.strip()}"
+        else:
+            current = None
         if mark:
             fence = mark.group(1)
-        elif match := HEADING.fullmatch(line):
-            section = match.group(1)
-        elif match := CHECKBOX.fullmatch(line):
-            text = match.group(4)
-            seen[section, text] += 1
-            items.append(
-                {
-                    "section": section, "text": text, "occurrence": seen[section, text],
-                    "checked": match.group(2) != " ", "line": number,
-                }
-            )
+        gap = False
+    seen: Counter[tuple[str, str]] = Counter()
+    for item in items:
+        key = item["section"], item["text"]
+        seen[key] += 1
+        item["occurrence"] = seen[key]
     return items
 
 
 def identity(item: dict[str, Any]) -> tuple[str, str, int]:
     return item["section"], item["text"], item["occurrence"]
-
-
-def tick(body: str, wanted: set[tuple[str, str, int]]) -> tuple[str, list[tuple[str, str, int]]]:
-    """Tick the wanted items that are open, and leave every other character as it is."""
-    lines = body.splitlines(keepends=True)
-    ticked = []
-    for item in checklist(body):
-        if identity(item) in wanted and not item["checked"]:
-            lines[item["line"]] = OPEN_BOX.sub(r"\g<1>x\g<2>", lines[item["line"]], count=1)
-            ticked.append(identity(item))
-    return "".join(lines), ticked
 
 
 def plan_path(repository: str, number: int) -> Path:
@@ -242,6 +244,19 @@ class Evidence:
         # The full folder name holds the device ID, which stays on this computer.
         return {**summary, "run": f"{parts[0]}-{parts[-1]}"} if isinstance(summary, dict) else {}
 
+    def devices(self) -> set[str]:
+        """Return the device IDs in the recorded runs. A device can be gone from the inventory by now."""
+        names = set()
+        for run in self._runs:
+            names.add((run.get("device") or {}).get("id"))
+            # A run that was refused is only recorded with its name.
+            name = run.get("name") or ""
+            if run.get("kind") == "scenario":
+                names |= {name[len(known) + 1:] for known in self.scenarios if name.startswith(f"{known}-")}
+            elif run.get("kind") != "run":
+                names.add(name)
+        return {name for name in names if name and name != "host"}
+
     def find(self, need: str) -> dict[str, Any]:
         kind, name, target, check = NEED.fullmatch(need).groups()  # type: ignore[union-attr]
         found = self._check(check) if check else self._recorded(kind, name, target)
@@ -278,7 +293,13 @@ class Evidence:
             "failures": len(failures),
             "run": shown["run"],
             "evidence": shown.get("evidence", []),
-            "build_id": shown.get("build_id", ""),
+            "failed": [
+                {
+                    "run": run["run"], "first": (run["reasons"] or [""])[0], "reason": "; ".join(run["reasons"]),
+                    "build_id": run.get("build_id", ""), "crashed": bool(run.get("faults")),
+                }
+                for run in failures
+            ],
         }
 
     def _matches(self, run: dict[str, Any], kind: str, name: str, target: str) -> bool:
@@ -326,10 +347,18 @@ class Reporter:
         self.redactor = Redactor()
         for value in known:
             self.redactor.learn_value(value)
+        names = sorted({*lab.load_state(lab.state_path())["devices"], *self.evidence.devices()}, key=len, reverse=True)
+        self.devices = re.compile(rf"(?<!\w)(?:{'|'.join(map(re.escape, names))})(?!\w)", re.IGNORECASE) if names else None
 
-    def clean(self, text: str) -> str:
-        """Make any text safe to publish: no secrets, no local details, and no Markdown of its own."""
-        text = self.redactor.text(" ".join(text.split()))
+    def clean(self, text: str, public: bool = False) -> str:
+        """Make any text safe to publish: no secrets, no local details, and no Markdown of its own.
+
+        Text that is public already can hold a word that is also a device ID, such as a target.
+        """
+        text = " ".join(text.split())
+        if self.devices and not public:
+            text = self.devices.sub("<device>", text)
+        text = self.redactor.text(text)
         for pattern, replacement in PRIVATE:
             text = pattern.sub(replacement, text)
         text = "".join(character for character in text if character.isprintable()).replace("`", "'")
@@ -352,36 +381,59 @@ class Reporter:
         found = []
         for name, need in sorted(failed.items()):
             kind, scenario, target, _ = NEED.fullmatch(name).groups()  # type: ignore[union-attr]
-            defect = {"need": name, "issue": "", "action": "none", "why": ""}
-            known = self.plan.get("known_defects", {}).get(name, "")
-            if kind == "scenario" and not known:
-                entries = self.scenarios[scenario].get("known_issues", [])
-                known = next((entry["issue"] for entry in entries if target in entry["targets"]), "")
-            if known:
-                defect.update(issue=known, why="already reported")
-            elif kind != "scenario":
-                defect["why"] = "only scenarios describe a defect well enough to file it"
-            elif need["failures"] < MIN_FAILURES:
-                defect["why"] = f"seen once; run it again, because a defect needs {MIN_FAILURES} failed runs"
-            else:
-                defect["action"] = "file"
-                title, body = self.defect_text(scenario, target, need)
-                defect.update(title=title, body=body)
-            found.append(defect)
+            planned = self.plan.get("known_defects", {}).get(name, "")
+            if planned or kind != "scenario":
+                why = "already reported" if planned else "only scenarios describe a defect well enough to file it"
+                found.append({"need": name, "step": "", "issue": planned, "action": "none", "why": why})
+                continue
+            # Runs that failed in different ways are different defects.
+            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for run in need["failed"]:
+                step = STEP.match(run["first"])
+                known = self.known_issue(scenario, target, run)
+                groups.setdefault((known, step.group() if step else ""), []).append(run)
+            for (known, place), runs in sorted(groups.items()):
+                defect = {"need": name, "step": place, "issue": known, "action": "none", "why": ""}
+                if known:
+                    defect["why"] = "already reported"
+                elif len(runs) < MIN_FAILURES:
+                    defect["why"] = f"seen once; run it again, because a defect needs {MIN_FAILURES} failed runs"
+                else:
+                    defect["action"] = "file"
+                    title, body = self.defect_text(scenario, target, defect, runs, need["runs"])
+                    defect.update(title=title, body=body)
+                found.append(defect)
         return found
 
-    def defect_text(self, scenario: str, target: str, need: dict[str, Any]) -> tuple[str, str]:
+    def known_issue(self, scenario: str, target: str, run: dict[str, Any]) -> str:
+        """Return the issue that describes how this run failed. The target alone is not enough."""
+        if run["crashed"]:
+            return ""
+        for entry in self.scenarios[scenario].get("known_issues", []):
+            if target in entry["targets"] and entry.get("seen") and re.search(entry["seen"], run["first"]):
+                return entry["issue"]
+        return ""
+
+    def defect_text(
+        self, scenario: str, target: str, defect: dict[str, Any], runs: list[dict[str, Any]], total: int
+    ) -> tuple[str, str]:
+        last = runs[-1]
+        place = f" at {defect['step']}" if defect["step"] else ""
+        related = [
+            entry["issue"] for entry in self.scenarios[scenario].get("known_issues", []) if target in entry["targets"]
+        ]
         body = [
-            defect_mark(need["need"]),
+            defect_mark(defect),
             "## Summary",
             "",
-            f"The lab scenario `{scenario}` fails on `{target}`.",
+            f"The lab scenario `{scenario}` fails on `{target}`{place}.",
             "",
             f"- Expected: {self.scenarios[scenario]['covers']}",
-            f"- Seen: {self.clean(need['reason'])}",
-            f"- Failed in {need['failures']} of {need['runs']} runs",
-            f"- Commit: {self.plan['commit']}, build `{need['build_id']}`",
-            f"- Last failed run: `{need['run']}`",
+            f"- Seen: {self.clean(last['reason'])}",
+            f"- Failed this way in {len(runs)} of {total} runs",
+            f"- Commit: {self.plan['commit']}, build `{last['build_id']}`",
+            f"- Last failed run: `{last['run']}`",
+            *([f"- Known issues of this scenario, which describe another failure: {', '.join(related)}"] if related else []),
             "",
             "## Reproduction",
             "",
@@ -394,7 +446,7 @@ class Reporter:
             "",
             f"Found while validating {self.plan['issue']}. Filed by the CIOT test lab; the cause was not analyzed.",
         ]
-        return f"lab: {scenario} fails on {target}", "\n".join(body) + "\n"
+        return f"lab: {scenario} fails on {target}{place}", "\n".join(body) + "\n"
 
     def comment(self, items: list[dict[str, Any]], defects: list[dict[str, Any]]) -> str:
         counts = Counter(item["result"] for item in items)
@@ -411,21 +463,26 @@ class Reporter:
         for number, item in enumerate(items, 1):
             basis = [self.basis(need) for need in item["needs"]]
             basis += [self.clean(text) for text in (item["reason"], item["note"]) if text]
-            lines.append(f"| {number} | {self.clean(item['text'])} | `{item['result']}` | {'<br>'.join(basis)} |")
+            lines.append(f"| {number} | {self.clean(item['text'], public=True)} | `{item['result']}` | {'<br>'.join(basis)} |")
+        if ready := [str(number) for number, item in enumerate(items, 1) if to_tick(item)]:
+            lines += ["", f"Ready to be ticked: {', '.join(ready)}."]
         if defects:
             lines += ["", "### Failures", ""]
             for defect in defects:
                 text = defect["issue"] or ("a defect issue will be filed" if defect["action"] == "file" else "not filed")
-                lines.append(f"- {self.clean(defect['need'])}: {text}{' (' + defect['why'] + ')' if defect['why'] else ''}")
+                place = f", {defect['step']}" if defect["step"] else ""
+                why = f" ({defect['why']})" if defect["why"] else ""
+                lines.append(f"- {self.clean(defect['need'], public=True)}{place}: {text}{why}")
         lines += [
             "",
-            "Only items with result `pass` are ticked. `blocked` says nothing about the firmware. "
+            "Only an item with result `pass` may be ticked, and a person does it: the lab never changes the text of an "
+            "issue. `blocked` says nothing about the firmware. "
             "The evidence of each run is kept on the lab computer under the run name.",
         ]
         return "\n".join(lines) + "\n"
 
     def basis(self, need: dict[str, Any]) -> str:
-        text = f"{self.clean(need['need'])}: `{need['result']}`"
+        text = f"{self.clean(need['need'], public=True)}: `{need['result']}`"
         if need.get("run"):
             text += f", run `{need['run']}`"
         if need.get("evidence"):
@@ -457,10 +514,11 @@ class Reporter:
             comment = self.github.write("PATCH", f"repos/{self.repository}/issues/comments/{old['id']}", {"body": body})
         else:
             comment = self.github.write("POST", f"{path}/comments", {"body": body})
-        return {"comment": comment["html_url"], "updated": bool(old), "ticked": self.tick_items(path, found["items"])}
+        ready = [item["text"] for item in found["items"] if to_tick(item)]
+        return {"comment": comment["html_url"], "updated": bool(old), "to_tick": ready}
 
     def file_defect(self, defect: dict[str, Any], login: str) -> None:
-        mark = defect_mark(defect["need"])
+        mark = defect_mark(defect)
         for issue in self.github.pages(f"repos/{FIRMWARE}/issues?state=all&creator={login}"):
             if (issue.get("body") or "").startswith(mark):
                 closed = issue["state"] == "closed"
@@ -473,18 +531,13 @@ class Reporter:
             defect["why"] = "filed now"
         defect.update(action="none", issue=f"{FIRMWARE}#{issue['number']}")
 
-    def tick_items(self, path: str, items: list[dict[str, Any]]) -> list[str]:
-        wanted = {identity(item) for item in items if item["result"] == "pass"}
-        # Read again right before the change, so that an edit made during the run is kept.
-        body = read_issue(self.github, self.repository, self.number).get("body") or ""
-        changed, ticked = tick(body, wanted)
-        if ticked:
-            self.github.write("PATCH", path, {"body": changed})
-        return [text for _, text, _ in ticked]
+
+def to_tick(item: dict[str, Any]) -> bool:
+    return item["result"] == "pass" and not item["checked"]
 
 
-def defect_mark(need: str) -> str:
-    return f"<!-- ciot-lab-defect {need} -->"
+def defect_mark(defect: dict[str, Any]) -> str:
+    return f"<!-- ciot-lab-defect {' '.join(filter(None, (defect['need'], defect['step'])))} -->"
 
 
 def make_report(reporter: Reporter, publish: bool) -> dict[str, Any]:

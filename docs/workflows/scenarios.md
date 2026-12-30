@@ -58,7 +58,7 @@ With several scenarios, the worst result decides: `fail`, then `blocked`, then `
 | `targets` | Targets that it can run on |
 | `steps`, `cleanup` | Lists of steps. `cleanup` is optional. |
 | `inputs` | Optional. Names and descriptions of values given with `--input`. An address needs `ip` in its name. |
-| `known_issues` | Optional. `issue`, `targets`, and `effect` of open defects. They never change the result. |
+| `known_issues` | Optional. `issue`, `targets`, and `effect` of open defects. They never change the result. `seen` is a regular expression for the first failure reason, taken from a recorded run. Without it, [issue validation](issue-validation.md) does not count a failure as already reported. |
 | `transport` | Optional. `uart` or `http`, when only one works. |
 | `timeout_seconds` | Optional, 600 by default and 3600 at most |
 
