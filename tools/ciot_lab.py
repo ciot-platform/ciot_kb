@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Lab commands for AI sessions. Output is JSON."""
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import importlib.util
+import json
+import os
+import platform
+import re
+import socket
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import local_state as lab  # noqa: E402
+from ciot_client import redact  # noqa: E402
+
+KB_ROOT = Path(__file__).resolve().parents[1]
+ESP_TARGETS = {"esp32", "esp32s3", "esp8266"}
+NRF_TARGETS = {"nrf52-pca10040", "nrf51", "nrf"}
+BUILD_TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040")
+PROGRAMMING = {"flash", "erase", "reset", "recover"}
+DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
+VERSION = re.compile(r"\d+\.\d+(?:\.\d+)*[a-z]?")
+WIFI_SETTINGS = Path("examples") / "common" / "wifi_settings.local.h"
+
+
+def host_target() -> str:
+    if platform.system() == "Windows":
+        return "windows"
+    return "wsl" if "microsoft" in platform.release().lower() else "linux"
+
+
+def command_output(command: list[str], timeout: float = 20.0) -> str:
+    """Return the output of a read-only command, or an empty string when it fails."""
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", check=False, timeout=timeout, stdin=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (result.stdout or result.stderr).strip() if result.returncode == 0 else ""
+
+
+def tool(command: list[str] | None, *version_arguments: str) -> dict[str, str]:
+    if not command or not command[0]:
+        return {"path": "", "version": ""}
+    match = VERSION.search(command_output([*command, *version_arguments])) if version_arguments else None
+    return {"path": " ".join(command), "version": match.group(0) if match else ""}
+
+
+def first_path(*names: str) -> list[str] | None:
+    return next(([path] for name in names if (path := lab.command_path(name))), None)
+
+
+def find_jlink() -> dict[str, str]:
+    """Locate J-Link Commander without starting it: it opens a session with the probe."""
+    path = lab.command_path("JLinkExe")
+    if not path:
+        path = lab.command_path("JLink.exe")
+        # The Java runtime ships an unrelated jlink.exe.
+        if "segger" not in path.lower():
+            path = ""
+    match = re.search(r"JLink_V(\d)(\d+[a-z]?)", str(Path(path).resolve())) if path else None
+    return {"path": path, "version": f"{match.group(1)}.{match.group(2)}" if match else ""}
+
+
+def idf_version(path: Path) -> str:
+    try:
+        text = (path / "tools" / "cmake" / "version.cmake").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    parts = [re.search(rf"IDF_VERSION_{name}\s+(\d+)", text) for name in ("MAJOR", "MINOR", "PATCH")]
+    return ".".join(part.group(1) for part in parts if part)
+
+
+def is_esp8266_sdk(path: Path) -> bool:
+    return (path / "components" / "esp8266").is_dir()
+
+
+def eim_files() -> list[Path]:
+    """Installation lists written by the Espressif Installation Manager."""
+    if platform.system() == "Windows":
+        return [Path(os.environ.get("SystemDrive", "C:") + "\\") / "Espressif" / "tools" / "eim_idf.json"]
+    return [Path.home() / ".espressif" / "tools" / "eim_idf.json"]
+
+
+def idf_compilers(folder: str) -> list[str]:
+    """List the ESP32 family targets whose compiler is on the PATH or in the tools folder of an installation."""
+    # The Installation Manager points at the folder with the tools, and IDF_TOOLS_PATH at the one above it.
+    installed = {
+        path.stem
+        for root in (Path(folder), Path(folder) / "tools")
+        for path in root.glob("xtensa-*/*/*/bin/xtensa-*-elf-gcc*")
+        if path.suffix in ("", ".exe")
+    }
+    names = {target: f"xtensa-{target}-elf-gcc" for target in ("esp32", "esp32s3")}
+    return [target for target, name in names.items() if name in installed or lab.command_path(name)]
+
+
+def find_idf(files: list[Path]) -> list[dict[str, Any]]:
+    """List ESP-IDF installations. The active one, or the one selected in the manager, is first."""
+    found: list[dict[str, Any]] = []
+    active = os.environ.get("IDF_PATH")
+    if active and (Path(active) / "tools" / "idf.py").is_file() and not is_esp8266_sdk(Path(active)):
+        environment = os.environ.get("IDF_PYTHON_ENV_PATH", "")
+        python = Path(environment) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        found.append({
+            "path": active,
+            "selected": True,
+            "python": str(python) if environment else "",
+            "activation_script": "",
+            "tools_path": os.environ.get("IDF_TOOLS_PATH") or str(Path.home() / ".espressif"),
+        })
+    for file in files:
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+            entries = [
+                {
+                    "path": item["path"],
+                    "selected": item["id"] == data.get("idfSelectedId"),
+                    "python": item.get("python", ""),
+                    "activation_script": item.get("activationScript", ""),
+                    "tools_path": item.get("idfToolsPath", ""),
+                }
+                for item in data["idfInstalled"]
+            ]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        known = {os.path.normcase(entry["path"]) for entry in found}
+        for entry in sorted(entries, key=lambda item: not item["selected"]):
+            if os.path.normcase(entry["path"]) in known or not (Path(entry["path"]) / "tools" / "idf.py").is_file():
+                continue
+            entry["selected"] = entry["selected"] and not found
+            found.append(entry)
+    for entry in found:
+        entry["version"] = idf_version(Path(entry["path"]))
+        entry["compilers"] = idf_compilers(entry["tools_path"]) if entry["tools_path"] else []
+    return found
+
+
+def find_esptool(idf: list[dict[str, Any]]) -> list[str] | None:
+    command = lab.find_esptool()
+    if command:
+        return command
+    # An environment can exist without the module, so it has to answer.
+    commands = ([entry["python"], "-m", "esptool"] for entry in idf if entry["python"] and Path(entry["python"]).is_file())
+    return next((command for command in commands if command_output([*command, "version"])), None)
+
+
+def find_esp8266_sdk() -> str:
+    for name in ("ESP8266_RTOS_SDK_PATH", "IDF_PATH"):
+        value = os.environ.get(name)
+        if value and is_esp8266_sdk(Path(value)):
+            return value
+    return ""
+
+
+def find_nrf_sdk() -> str:
+    root = os.environ.get("NRF_PATH")
+    path = Path(root) / "nRF5_SDK_17" if root else None
+    return str(path) if path and path.is_dir() else ""
+
+
+def package_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+def find_tools() -> dict[str, Any]:
+    idf = find_idf(eim_files())
+    return {
+        "cmake": tool(first_path("cmake"), "--version"),
+        "c_compiler": tool(first_path("gcc", "cc", "clang"), "-dumpfullversion"),
+        "make": tool(first_path("make", "mingw32-make"), "--version"),
+        "ninja": tool(first_path("ninja"), "--version"),
+        "esp_idf": idf,
+        "esptool": tool(find_esptool(idf), "version"),
+        "esp8266_rtos_sdk": {"path": find_esp8266_sdk(), "version": ""},
+        "xtensa_lx106_gcc": tool(first_path("xtensa-lx106-elf-gcc"), "-dumpfullversion"),
+        "gnu_arm": tool(first_path("arm-none-eabi-gcc"), "-dumpfullversion"),
+        "nrf5_sdk_17": {"path": find_nrf_sdk(), "version": ""},
+        "nrfjprog": tool(first_path("nrfjprog"), "--version"),
+        "jlink": find_jlink(),
+        "python_packages": {name: package_version(name) for name in ("protobuf", "pyserial", "paho-mqtt")},
+    }
+
+
+def find_repo(name: str) -> dict[str, Any]:
+    roots = [Path(value) for value in [os.environ.get("CIOT_PATH")] if value] + [KB_ROOT.parent]
+    path = next((root / name for root in roots if (root / name / ".git").exists()), None)
+    if path is None:
+        return {"path": "", "branch": "", "commit": "", "dirty": None}
+    git = ["git", "--no-optional-locks", "-C", str(path)]
+    commit = command_output([*git, "rev-parse", "HEAD"])
+    return {
+        "path": str(path),
+        "branch": command_output([*git, "branch", "--show-current"]),
+        "commit": commit,
+        "dirty": bool(command_output([*git, "status", "--porcelain"])) if commit else None,
+    }
+
+
+@dataclass
+class Context:
+    """Everything detected on this host, so that the rules below stay free of side effects."""
+
+    host: str
+    tools: dict[str, Any]
+    repos: dict[str, dict[str, Any]]
+    ports: list[dict[str, str]]
+    ports_error: str = ""
+    wifi_settings: bool = False
+    owner: str | None = None
+    reachable: dict[tuple[str, int], bool] = field(default_factory=dict)
+
+    def answers(self, host: str, port: int) -> bool:
+        if (host, port) not in self.reachable:
+            try:
+                with socket.create_connection((host, port), timeout=1.0):
+                    self.reachable[host, port] = True
+            except (OSError, UnicodeError):
+                self.reachable[host, port] = False
+        return self.reachable[host, port]
+
+
+def verdict(reasons: list[str]) -> dict[str, Any]:
+    return {"status": "blocked", "reasons": reasons} if reasons else {"status": "runnable"}
+
+
+def missing(context: Context, **names: str) -> list[str]:
+    return [f"{label} was not found" for key, label in names.items() if not context.tools[key]["path"]]
+
+
+def build_reasons(target: str, context: Context) -> list[str]:
+    reasons = [] if context.repos["ciot_c"]["path"] else ["the ciot_c checkout was not found (set CIOT_PATH)"]
+    if target in lab.HOST_TARGETS:
+        if target != context.host:
+            return [f"this host is {context.host}, not {target}"]
+        reasons += missing(context, cmake="CMake", c_compiler="a C compiler")
+        if not context.tools["make"]["path"] and not context.tools["ninja"]["path"]:
+            reasons.append("neither Make nor Ninja was found")
+    elif target == "esp8266":
+        reasons += missing(
+            context,
+            esp8266_rtos_sdk="ESP8266 RTOS SDK (ESP8266_RTOS_SDK_PATH or IDF_PATH)",
+            xtensa_lx106_gcc="xtensa-lx106-elf-gcc",
+        )
+    elif target in ESP_TARGETS:
+        if not context.tools["esp_idf"]:
+            return [*reasons, "ESP-IDF was not found (IDF_PATH or the Espressif Installation Manager)"]
+        # Builds use the first one.
+        idf = context.tools["esp_idf"][0]
+        if not idf["python"] or not Path(idf["python"]).is_file():
+            reasons.append(f"the Python environment of ESP-IDF {idf['version']} was not found; run its install or activation script")
+        if target not in idf["compilers"]:
+            reasons.append(f"ESP-IDF {idf['version']} has no compiler for {target}")
+    else:
+        reasons += missing(
+            context, gnu_arm="arm-none-eabi-gcc", make="Make", nrf5_sdk_17="nRF5 SDK 17 (NRF_PATH/nRF5_SDK_17)"
+        )
+    return reasons
+
+
+def target_report(context: Context) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+    for target in BUILD_TARGETS:
+        result = verdict(build_reasons(target, context))
+        report[target] = {"build": result, "run": result} if target in lab.HOST_TARGETS else {"build": result}
+    return report
+
+
+def endpoint_report(name: str, endpoint: dict[str, Any], context: Context) -> dict[str, Any]:
+    protocol = endpoint.get("protocol", "")
+    port = endpoint.get("port") or DEFAULT_PORTS.get(protocol, 0)
+    host = endpoint.get("host", "")
+    return {
+        "name": name,
+        "protocol": protocol,
+        "host": host,
+        "port": port,
+        "reachable": context.answers(host, port),
+        "requires": endpoint.get("requires", ""),
+    }
+
+
+def capability_reasons(device: dict[str, Any], *names: str) -> list[str]:
+    if set(names) & set(device.get("capabilities", [])):
+        return []
+    return [f"capability {' or '.join(names)} is not declared for the device"]
+
+
+def port_reasons(device: dict[str, Any], ports: list[dict[str, str]], state: dict[str, Any], context: Context) -> list[str]:
+    """Tell why the saved port cannot be used. It also selects the J-Link of an nRF52 board."""
+    if context.ports_error:
+        return [f"serial ports could not be listed: {context.ports_error}"]
+    if not device.get("usb_instance_ids"):
+        return ["the device is not bound to a USB identity (bind-device)"]
+    if not ports:
+        return ["no bound USB port of the device is connected"]
+    for port in ports:
+        if owner := lab.protected_port_owner(state, port):
+            return [f"port {port['port']} belongs to protected device {owner[0]}"]
+    selected = device.get("profiles", {}).get("runtime", {}).get("serial", {}).get("port", "")
+    if not selected:
+        return ["no runtime serial profile is saved"]
+    if not any(lab.port_matches_path(port, selected) for port in ports):
+        return [f"saved runtime port {selected} is not a connected port of the device"]
+    return []
+
+
+def transport_report(
+    device: dict[str, Any],
+    port_problems: list[str],
+    endpoints: list[dict[str, Any]],
+    context: Context,
+) -> dict[str, Any]:
+    packages = context.tools["python_packages"]
+    client = [] if packages["protobuf"] else ["Python package protobuf is not installed"]
+    root = context.repos["ciot_c"]["path"]
+    if not root or not (Path(root) / "scripts" / "ciot" / "proto" / "v2" / "msg_pb2.py").is_file():
+        client.append("the Python protobufs were not found in ciot_c/scripts")
+
+    uart = capability_reasons(device, "ciot-uart") + client + port_problems
+    if not packages["pyserial"]:
+        uart.append("Python package pyserial is not installed")
+    report = {"uart": verdict(uart)}
+
+    for name in ("http", "mqtt"):
+        if device.get("target") in NRF_TARGETS:
+            report[name] = verdict([f"{name} is not available on {device['target']}"])
+            continue
+        reasons = capability_reasons(device, name) + client
+        if name == "mqtt" and not packages["paho-mqtt"]:
+            reasons.append("Python package paho-mqtt is not installed")
+        saved = [item for item in endpoints if item["protocol"] == name]
+        if not saved:
+            reasons.append(f"no {name} endpoint is saved for the device")
+        elif not any(item["reachable"] for item in saved):
+            reasons.append(f"{saved[0]['host']}:{saved[0]['port']} does not accept connections")
+        report[name] = verdict(reasons)
+    return report
+
+
+def operation_reasons(
+    device_id: str,
+    device: dict[str, Any],
+    operation: str,
+    port_problems: list[str],
+    transports: dict[str, Any],
+    context: Context,
+) -> list[str]:
+    target = device.get("target", "")
+    pins = device.get("safe_gpio_pins", [])
+    if operation == "gpio" and not pins:
+        reasons = ["no GPIO pin is declared safe for the device"]
+        if operation not in lab.granted_operations(device):
+            reasons.append(f"operation gpio is not granted for device {device_id}")
+    else:
+        reasons = [reason] if (reason := lab.operation_block(device_id, device, operation, pins)) else []
+
+    if operation in PROGRAMMING:
+        if target in NRF_TARGETS:
+            reasons += capability_reasons(device, "program-jlink")
+            reasons += missing(context, nrfjprog="nrfjprog", jlink="J-Link software")
+        elif target in ESP_TARGETS:
+            reasons += capability_reasons(device, "flash-uart") + missing(context, esptool="esptool")
+        reasons += port_problems
+        if operation == "recover" and device.get("recovery", "") in ("", "manual"):
+            reasons.append("no automatic recovery method is recorded for the device")
+    elif operation == "monitor":
+        reasons += capability_reasons(device, "monitor") + port_problems
+        if not context.tools["python_packages"]["pyserial"]:
+            reasons.append("Python package pyserial is not installed")
+    elif operation == "map":
+        reasons += transports["uart"].get("reasons", [])
+    elif operation == "ota" and target not in ESP_TARGETS:
+        return [f"OTA is not available on {target}"]
+    elif operation == "dfu" and target not in NRF_TARGETS:
+        return [f"DFU is not available on {target}"]
+    else:
+        if operation in ("ota", "dfu"):
+            reasons += capability_reasons(device, operation)
+        if all(item["status"] == "blocked" for item in transports.values()):
+            reasons.append("no CIOT transport is runnable")
+    return reasons
+
+
+def device_report(device_id: str, device: dict[str, Any], state: dict[str, Any], context: Context) -> dict[str, Any]:
+    ports = [port for port in context.ports if lab.device_port_matches(device, port)]
+    lease = lab.active_lease(state, device_id)
+    report = {
+        "target": device.get("target", ""),
+        "board": device.get("board", ""),
+        "description": device.get("description", ""),
+        "enabled": device.get("enabled", False),
+        "protected": device.get("protected", False),
+        "lease": {"owner": lease["owner"], "expires_at": lease["expires_at"]} if lease else None,
+        "granted_operations": sorted(lab.granted_operations(device)),
+        "safe_gpio_pins": device.get("safe_gpio_pins", []),
+        "recovery": device.get("recovery", ""),
+        "connected_ports": [port["port"] for port in ports],
+    }
+    operations = sorted(lab.READ_OPERATIONS | lab.GRANTABLE_OPERATIONS)
+    refused = lab.usage_block(device_id, device)
+    if not refused and lease and lease["owner"] != context.owner:
+        refused = f"device {device_id} is leased by {lease['owner']}"
+    if refused:
+        # A device that may not be used is not contacted either.
+        blocked = verdict([refused])
+        report["transports"] = {name: blocked for name in ("uart", "http", "mqtt")}
+        report["operations"] = {name: blocked for name in operations}
+        return report
+
+    port_problems = port_reasons(device, ports, state, context)
+    endpoints = [endpoint_report(name, item, context) for name, item in sorted(device.get("endpoints", {}).items())]
+    transports = transport_report(device, port_problems, endpoints, context)
+    report["endpoints"] = endpoints
+    report["transports"] = transports
+    report["operations"] = {
+        name: verdict(operation_reasons(device_id, device, name, port_problems, transports, context))
+        for name in operations
+    }
+    return report
+
+
+def resources_data(state: dict[str, Any], context: Context) -> dict[str, Any]:
+    bound = {identity for device in state["devices"].values() for identity in device.get("usb_instance_ids", [])}
+    fixtures = [
+        endpoint_report(key.partition(":")[2], endpoint, context)
+        for key, endpoint in sorted(state["endpoints"].items())
+        if key.partition(":")[0] == context.host
+    ]
+    notes = lab.unassigned_entries(state)
+    if context.ports_error:
+        notes.append(f"Serial ports could not be listed: {context.ports_error}")
+    if not state["devices"]:
+        notes.append("No device is registered. Use the ciot-lab-setup skill with the user.")
+    return {
+        "host": {"target": context.host, "system": platform.system(), "release": platform.release()},
+        "tools": context.tools,
+        "repos": context.repos,
+        "fixtures": {"network": fixtures, "wifi_settings_file": context.wifi_settings},
+        "targets": target_report(context),
+        "devices": {
+            device_id: device_report(device_id, device, state, context)
+            for device_id, device in sorted(state["devices"].items())
+        },
+        "unregistered_ports": [
+            {key: port.get(key, "") for key in ("port", "identity", "candidate_target", "confidence")}
+            for port in context.ports
+            if lab.port_usb_identity(port) not in bound
+        ],
+        "notes": notes,
+    }
+
+
+def detect(owner: str | None) -> Context:
+    ports: list[dict[str, str]] = []
+    error = ""
+    try:
+        ports = lab.discover_ports()
+    except (OSError, ValueError) as failure:
+        error = str(failure)
+    repos = {name: find_repo(name) for name in ("ciot_c", "ciot_protos")}
+    ciot_c = repos["ciot_c"]["path"]
+    return Context(
+        host=host_target(),
+        tools=find_tools(),
+        repos=repos,
+        ports=ports,
+        ports_error=error,
+        wifi_settings=bool(ciot_c) and (Path(ciot_c) / WIFI_SETTINGS).is_file(),
+        owner=owner,
+    )
+
+
+def resources(args: argparse.Namespace) -> int:
+    state = lab.load_state(lab.state_path())
+    print(json.dumps(redact("", resources_data(state, detect(args.owner))), indent=2, sort_keys=True))
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description=__doc__)
+    subcommands = result.add_subparsers(dest="command", required=True)
+    report = subcommands.add_parser("resources", help="report what this host can build, reach, and operate")
+    report.add_argument("--owner", help="lease owner of the calling session")
+    report.set_defaults(handler=resources)
+    return result
+
+
+def main() -> int:
+    args = parser().parse_args()
+    try:
+        return args.handler(args)
+    except (OSError, ValueError) as error:
+        print(f"Lab error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
