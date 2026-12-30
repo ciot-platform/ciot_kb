@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator
 MAX_PAYLOAD = 2048
 IDLE_SECONDS = 0.1
 MAX_LOG_BYTES = 256 * 1024
+MAX_LINE_BYTES = 8 * 1024
 READ_ATTEMPTS = 3
 
 REDACTED = "<redacted>"
@@ -666,6 +667,9 @@ class CiotClient:
         data = self._log + self.transport.take_log()
         end = data.rfind(b"\n") + 1
         self._log = data[end:]
+        if len(self._log) > MAX_LINE_BYTES:
+            # Showing a part of the line could show a part of a secret, so all of it is marked as binary.
+            self._log = b"\0"
         return self.redactor.lines(data[:end])
 
     def _exchange(self, request: Any, timeout: float) -> Any:
