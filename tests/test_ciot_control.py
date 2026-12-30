@@ -168,6 +168,34 @@ class RefusalTests(ControlCase):
         self.assert_blocked(self.control("restart"), "not granted")
         self.assertEqual(self.firmware.requests, [])
 
+    def test_checks_are_made_after_the_wait_for_another_operation(self) -> None:
+        real = lab.state_lock
+
+        def lock(path: Path):
+            if path.parent.name == "locks":
+                self.change(safe_gpio_pins=[])
+            return real(path)
+
+        with mock.patch.object(lab, "state_lock", lock):
+            self.assert_blocked(self.control("set", {4: "high"}), "not declared safe")
+        self.assertEqual(self.firmware.sent, 0)
+
+    def test_lease_is_extended_only_by_changes(self) -> None:
+        before = lab.load_state(self.state)["leases"]["board"]["expires_at"]
+        self.control("read")
+        self.assertEqual(lab.load_state(self.state)["leases"]["board"]["expires_at"], before)
+        self.control("configure", {4: ("output", "disabled")})
+        self.assertGreater(lab.load_state(self.state)["leases"]["board"]["expires_at"], before)
+
+    def test_registered_host_is_not_restarted_and_must_be_a_host(self) -> None:
+        self.change(target="linux")
+        self.firmware = Firmware("http")
+        self.assert_blocked(self.control("restart", kind="http"), "do not come back")
+        self.assertEqual(self.firmware.sent, 0)
+        self.assert_blocked(self.control("read", kind="http"), "not a host")
+        self.firmware = Firmware("http", "SYS_HW_LINUX")
+        self.assertEqual(self.control("read", kind="http")["result"], "pass")
+
     def test_host_rejects_other_computers_boards_and_restart(self) -> None:
         self.assert_blocked(self.control("read", device=None, url="http://192.0.2.1/v1/device"), "on this computer")
         self.assert_blocked(self.control("restart", device=None), "do not come back")
@@ -227,8 +255,22 @@ class GpioTests(ControlCase):
 class NrfGpioTests(ControlCase):
     target = "nrf52-pca10040"
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.change(hardware_id="nrf-89abcdefcc000001")
+
+    @unittest.skipUnless(HAS_IDENTITY, "these protobufs have no device_id")
+    def test_network_address_must_belong_to_the_registered_board(self) -> None:
+        self.firmware = Firmware("http", "SYS_HW_NRF52", "010000ccefcdab89")
+        self.assertEqual(self.control("read", kind="http")["result"], "pass")
+        self.firmware.mac = "020000ccefcdab89"
+        self.assert_blocked(self.control("read", kind="http"), "not the registered one")
+        self.firmware.mac = ""
+        self.assert_blocked(self.control("restart", kind="http"), "cannot be identified")
+        self.assertEqual(self.firmware.requests, [])
+
     def test_nrf_gpio_is_simulated(self) -> None:
-        self.firmware = Firmware(hw_type="SYS_HW_NRF52")
+        self.firmware = Firmware(hw_type="SYS_HW_NRF52", mac="")
         self.assertEqual(self.control("read")["evidence"], "simulated")
 
 
@@ -256,6 +298,15 @@ class RestartTests(ControlCase):
         self.firmware.log = b"rst:0x1 (POWERON_RESET),boot:0x13\n"
         self.firmware.on_restart = lambda: None
         self.assert_blocked(self.control("restart"), "do not prove")
+
+    def test_line_that_began_before_the_request_is_no_proof(self) -> None:
+        for before, after in ((b"rst:0x1 (POWERON_RESET)", b",boot:0x13\n"), (b"rst:0x1", b" (POWERON_RESET)\n")):
+            with self.subTest(before):
+                self.firmware = Firmware()
+                self.firmware.reset = [3, 1]
+                self.firmware.log = before
+                self.firmware.on_restart = lambda: setattr(self.firmware, "log", after)
+                self.assert_blocked(self.control("restart"), "do not prove")
 
     def test_crash_and_silence_fail(self) -> None:
         def crash() -> None:

@@ -25,8 +25,8 @@ from typing import Any, Callable, Iterator
 # is told apart from a frame as soon as the two bytes after it arrive.
 MAX_PAYLOAD = 2048
 IDLE_SECONDS = 0.1
-MAX_EVENTS = 256
 MAX_LOG_BYTES = 256 * 1024
+MAX_LINE_BYTES = 8 * 1024
 READ_ATTEMPTS = 3
 
 REDACTED = "<redacted>"
@@ -51,6 +51,8 @@ SECRET_TEXT = re.compile(
 URL_USERINFO = re.compile(r"(://)[^/?#\s]*@")
 URL_QUERY = re.compile(r"(://[^?\s]*\?)\S+")
 BINARY_TEXT = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f\ufffd]")
+# Bytes that can follow a "{" in log text.
+TEXT_BYTES = frozenset(b"\t\n\r\x1b") | frozenset(range(0x20, 0x7F))
 
 
 class ClientError(Exception):
@@ -115,6 +117,7 @@ class FrameDecoder:
         self.rejected = 0
         self._buffer = bytearray()
         self._hidden = 0
+        self._suspect = 0
 
     def feed(self, data: bytes) -> list[bytes]:
         self._buffer += data
@@ -137,6 +140,7 @@ class FrameDecoder:
                 payloads.append(bytes(self._buffer[3 : end - 1]))
                 del self._buffer[:end]
                 self._hidden = max(0, self._hidden - end)
+                self._suspect = 0
             elif state == "pending":
                 nested = self._next_complete() if idle else -1
                 if nested < 0:
@@ -146,7 +150,9 @@ class FrameDecoder:
             else:
                 if state == "undecodable":
                     self.rejected += 1
-                if state != "text":
+                if state == "damaged":
+                    self._suspect = self.max_payload + 4
+                elif state != "text":
                     # Damaged frame: search it again, but keep its content out of the log.
                     self._hidden = max(self._hidden, end)
                 self._discard(1)
@@ -156,7 +162,7 @@ class FrameDecoder:
             return "pending", 0
         size = int.from_bytes(self._buffer[start + 1 : start + 3], "little")
         if not 0 < size <= self.max_payload:
-            return "text", 0
+            return ("text" if TEXT_BYTES.issuperset(self._buffer[start + 1 : start + 3]) else "damaged"), 0
         end = start + size + 4
         if len(self._buffer) < end:
             return "pending", end
@@ -180,7 +186,12 @@ class FrameDecoder:
             # Marks the log line as binary, see Redactor.lines().
             self.log.append(0)
             self._hidden -= hidden
-        self.log += self._buffer[hidden:count]
+        # The end of a frame with a damaged size is unknown. Its lines are marked instead of removed,
+        # so what follows can still be searched for faults.
+        suspect = max(0, min(count, self._suspect) - hidden)
+        self.log += self._buffer[hidden : hidden + suspect].replace(b"\n", b"\n\0")
+        self.log += self._buffer[hidden + suspect : count]
+        self._suspect = max(0, self._suspect - count)
         del self._buffer[:count]
         if len(self.log) > MAX_LOG_BYTES:
             del self.log[: len(self.log) - MAX_LOG_BYTES]
@@ -354,7 +365,7 @@ class HttpTransport(Transport):
         while True:
             try:
                 with self._opener.open(request, timeout=max(deadline - time.monotonic(), 0.001)) as response:
-                    body = response.read(MAX_PAYLOAD)
+                    body = response.read(MAX_PAYLOAD + 1)
                 break
             except urllib.error.HTTPError as error:
                 error.close()
@@ -370,7 +381,12 @@ class HttpTransport(Transport):
             except TimeoutError as error:
                 raise RequestTimeout("no HTTP response") from error
             except (OSError, http.client.HTTPException) as error:
-                raise TransportError(f"HTTP request failed: {getattr(error, 'reason', error)}") from error
+                reason = getattr(error, "reason", error)
+                if isinstance(reason, TimeoutError):
+                    raise RequestTimeout("no HTTP connection") from error
+                raise TransportError(f"HTTP request failed: {reason}") from error
+        if len(body) > MAX_PAYLOAD:
+            raise DecodeError(f"the HTTP response is larger than {MAX_PAYLOAD} bytes")
         if self.accept(body):
             self._payloads.append(body)
         else:
@@ -517,16 +533,19 @@ class Redactor:
 
     def learn(self, message: Any) -> None:
         for value in _secret_values(message):
-            self.learn_value(value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value))
+            self.learn_value(value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value)
 
     def learn_value(self, value: str) -> None:
-        # Shorter values would also remove unrelated text.
-        if len(value) >= 4:
-            self._known.add(value)
+        # Logs are redacted line by line, so each line of the value is a secret too.
+        self._known.update(part for part in (value, *value.splitlines()) if part.strip())
 
     def text(self, text: str) -> str:
         for value in sorted(self._known, key=len, reverse=True):
-            text = text.replace(value, REDACTED)
+            if len(value) >= 4:
+                text = text.replace(value, REDACTED)
+            else:
+                # Inside a longer word, a short value is unrelated text.
+                text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", REDACTED, text)
         return redact_text(text)
 
     def lines(self, data: bytes) -> str:
@@ -588,14 +607,17 @@ class Response:
 
 
 class CiotClient:
-    """Send requests and match their responses. Other messages are kept in `events`."""
+    """Send requests and match their responses.
+
+    Other messages are kept in `events`, without a limit: a caller that runs for long must take them out.
+    """
 
     def __init__(self, transport: Transport, protocol: SimpleNamespace, timeout: float = 3.0) -> None:
         self.transport = transport
         self.protocol = protocol
         self.timeout = timeout
         self.redactor = Redactor()
-        self.events: deque[Any] = deque(maxlen=MAX_EVENTS)
+        self.events: deque[Any] = deque()
         self._log = b""
         # A random start keeps late responses to an earlier session from matching.
         self._next_id = secrets.randbelow(2**31) + 1
@@ -645,6 +667,9 @@ class CiotClient:
         data = self._log + self.transport.take_log()
         end = data.rfind(b"\n") + 1
         self._log = data[end:]
+        if len(self._log) > MAX_LINE_BYTES:
+            # Showing a part of the line could show a part of a secret, so all of it is marked as binary.
+            self._log = b"\0"
         return self.redactor.lines(data[:end])
 
     def _exchange(self, request: Any, timeout: float) -> Any:
@@ -688,7 +713,8 @@ class CiotClient:
             return True
         # The Core answers as itself, or with the type cleared, when it refuses a request.
         types = self.protocol.IfaceType
-        return message.error != 0 and message.iface.type in (types.IFACE_TYPE_CIOT, types.IFACE_TYPE_UNDEFINED)
+        refusals = ((0, types.IFACE_TYPE_CIOT), (request.iface.id, types.IFACE_TYPE_UNDEFINED))
+        return message.error != 0 and (message.iface.id, message.iface.type) in refusals
 
     def _decodes(self, payload: bytes) -> bool:
         from google.protobuf.message import DecodeError as ProtobufDecodeError

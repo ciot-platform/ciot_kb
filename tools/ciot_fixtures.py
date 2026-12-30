@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import local_state as lab  # noqa: E402
 from ciot_build import WIFI_SETTINGS  # noqa: E402
-from ciot_client import redact_text  # noqa: E402
+from ciot_client import Redactor  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
 START_SECONDS = 15
@@ -102,6 +102,10 @@ class Service:
         self.counts: dict[str, int] = {}
         self._events = events
         self._server: Server | None = None
+        # Clients choose their IDs, topics, and paths, and some put a credential in them.
+        self.redactor = Redactor()
+        if config.get("credentials"):
+            self.redactor.learn_value(config["credentials"][1])
 
     @property
     def online(self) -> bool:
@@ -138,9 +142,14 @@ class Service:
             self.counts[event] = self.counts.get(event, 0) + 1
             if sum(self.counts.values()) > MAX_EVENTS:
                 return
-            entry = {"at": datetime.now(timezone.utc).isoformat(), "event": event, **values}
+            shown = {key: self.redactor.text(value) if isinstance(value, str) else value for key, value in values.items()}
+            entry = {"at": datetime.now(timezone.utc).isoformat(), "event": event, **shown}
             with self._events.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(entry, sort_keys=True) + "\n")
+
+    def served(self) -> dict[str, dict[str, Any]]:
+        """Describe the files that this fixture holds in memory."""
+        return {}
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -174,7 +183,7 @@ class HttpHandler(BaseHTTPRequestHandler):
         service.record(
             "request",
             method=self.command,
-            path=redact_text(path),
+            path=path,
             body_bytes=len(body),
             body_sha256=hashlib.sha256(body).hexdigest(),
             status=0 if fault.get("drop") else status,
@@ -206,6 +215,12 @@ class HttpService(Service):
         # Kept in memory, so a new build cannot change an image that is being tested.
         self.files = {name: Path(path).read_bytes() for name, path in config["files"].items()}
 
+    def served(self) -> dict[str, dict[str, Any]]:
+        return {
+            name: {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+            for name, content in self.files.items()
+        }
+
 
 def text_field(data: bytes, offset: int) -> tuple[bytes, int]:
     size = int.from_bytes(data[offset : offset + 2], "big")
@@ -236,6 +251,7 @@ class MqttHandler(socketserver.BaseRequestHandler):
         self.subscriptions: dict[str, int] = {}
         self.will: tuple[str, bytes, int, bool] | None = None
         self.accepted = False
+        self.clean = False
         self._send_lock = threading.Lock()
         self._packet_id = 0
         self._received: set[int] = set()
@@ -248,7 +264,7 @@ class MqttHandler(socketserver.BaseRequestHandler):
                 return
             while self.packet(*self.read_packet()):
                 pass
-            self.will = None
+            self.clean = True
         except (ValueError, IndexError) as error:
             self.service.record("protocol_error", client_id=self.client_id, reason=str(error))
         except OSError:
@@ -258,8 +274,8 @@ class MqttHandler(socketserver.BaseRequestHandler):
         if not self.accepted:
             return
         self.service.remove(self)
-        self.service.record("disconnect", client_id=self.client_id, clean=self.will is None)
-        if self.will is not None:
+        self.service.record("disconnect", client_id=self.client_id, clean=self.clean)
+        if self.will is not None and not self.clean:
             self.service.route(*self.will)
 
     def read_exactly(self, size: int) -> bytes:
@@ -286,6 +302,8 @@ class MqttHandler(socketserver.BaseRequestHandler):
         return header >> 4, header & 0x0F, self.read_exactly(size)
 
     def send(self, header: int, data: bytes) -> None:
+        if self.service.faults.get("mute"):
+            return
         size, length = len(data), bytearray()
         while True:
             size, digit = divmod(size, 128)
@@ -458,7 +476,7 @@ class MqttService(Service):
 
     def status(self) -> dict[str, Any]:
         with self.lock:
-            return {**super().status(), "clients": sorted(self._clients)}
+            return {**super().status(), "clients": sorted(self.redactor.text(name) for name in self._clients)}
 
 
 class ControlHandler(BaseHTTPRequestHandler):
@@ -496,8 +514,13 @@ def serve() -> int:
     """Entry point of the background process. The settings come from stdin because they can hold credentials."""
     config = json.loads(sys.stdin.read())
     folder = Path(config["folder"])
-    service: Service = {"http": HttpService, "mqtt": MqttService}[config["kind"]](config, folder / "events.jsonl")
     token, stopped = secrets.token_hex(16), threading.Event()
+    kinds: dict[str, type[Service]] = {"http": HttpService, "mqtt": MqttService}
+    try:
+        service = kinds[config["kind"]](config, folder / "events.jsonl")
+    except OSError as error:
+        print(f"cannot read a file: {error}", flush=True)
+        return 1
     try:
         service.resume()
     except OSError as error:
@@ -512,7 +535,7 @@ def serve() -> int:
         "bind": config["bind"],
         "port": service.port,
         "authentication": bool(config.get("credentials")),
-        "files": config["served"],
+        "files": service.served(),
         "expires_at": time.time() + config["seconds"],
         "control": control.server_address[1],
         "token": token,
@@ -539,14 +562,13 @@ def start(kind: str, owner: str, bind: str, port: int, seconds: float, files: li
     lab.validate_name(owner, "owner")
     if ipaddress.IPv4Address(bind).is_unspecified:
         raise FixtureError("a fixture must listen on one address, not on all of them")
-    served = {}
+    names = set()
     for path in files:
         if not path.is_file():
             raise FixtureError(f"file not found: {path}")
-        if path.name in served:
+        if path.name in names:
             raise FixtureError(f"two files are named {path.name}")
-        content = path.read_bytes()
-        served[path.name] = {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        names.add(path.name)
     credentials = [os.environ.get(USERNAME, ""), os.environ.get(PASSWORD, "")]
     fixture_id = f"{kind}-{secrets.token_hex(4)}"
     folder = fixtures_path() / fixture_id
@@ -560,7 +582,6 @@ def start(kind: str, owner: str, bind: str, port: int, seconds: float, files: li
         "seconds": seconds,
         "folder": str(folder),
         "files": {path.name: str(path.resolve()) for path in files},
-        "served": served,
         "credentials": credentials if kind == "mqtt" and credentials[0] else None,
     }
     environment = {key: value for key, value in os.environ.items() if key not in (USERNAME, PASSWORD)}
@@ -576,22 +597,26 @@ def start(kind: str, owner: str, bind: str, port: int, seconds: float, files: li
             creationflags=flags,
             start_new_session=os.name != "nt",
         )
-    assert process.stdin is not None
-    process.stdin.write(json.dumps(config).encode())
-    process.stdin.close()
-    deadline = time.monotonic() + START_SECONDS
-    while not (folder / "fixture.json").exists():
-        if process.poll() is not None or time.monotonic() > deadline:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            lines = (folder / "server.log").read_text(encoding="utf-8", errors="replace").splitlines()
-            shutil.rmtree(folder, ignore_errors=True)
-            raise FixtureError(lines[-1] if lines else "the fixture did not start in time")
-        time.sleep(0.05)
+    try:
+        assert process.stdin is not None
+        process.stdin.write(json.dumps(config).encode())
+        process.stdin.close()
+        deadline = time.monotonic() + START_SECONDS
+        while not (folder / "fixture.json").exists():
+            if process.poll() is not None or time.monotonic() > deadline:
+                lines = (folder / "server.log").read_text(encoding="utf-8", errors="replace").splitlines()
+                raise FixtureError(lines[-1] if lines else "the fixture did not start in time")
+            time.sleep(0.05)
+        started = describe(read_record(fixture_id))
+    except BaseException:
+        # An interruption counts too: nobody else knows this process yet.
+        process.kill()
+        process.wait()
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     # The fixture outlives this command on purpose.
     process.returncode = 0
-    return describe(read_record(fixture_id))
+    return started
 
 
 def read_record(fixture_id: str) -> dict[str, Any]:

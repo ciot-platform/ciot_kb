@@ -15,7 +15,8 @@ sys.path.insert(0, str(TOOLS))
 import ciot_flash  # noqa: E402
 import local_state as lab  # noqa: E402
 from ciot_build import sha256  # noqa: E402
-from ciot_client import RequestTimeout, Response  # noqa: E402
+from ciot_client import Redactor, RequestTimeout, Response, TransportError  # noqa: E402
+from ciot_run import Recorder  # noqa: E402
 
 MAC = "aa:bb:cc:00:00:01"
 ESPTOOL = {"esptool": ["esptool"], "nrfjprog": ["nrfjprog"]}
@@ -28,13 +29,17 @@ def esp_output(chip: str = "ESP32", mac: str = MAC) -> str:
 class Board:
     """Stands in for esptool and nrfjprog, and remembers what they were asked to do."""
 
-    def __init__(self, chip: str = "ESP32", mac: str = MAC, fail: str = "") -> None:
+    def __init__(self, chip: str = "ESP32", mac: str = MAC, fail: str = "", errors: dict | None = None) -> None:
         self.chip, self.mac, self.fail = chip, mac, fail
+        self.errors = errors or {}
         self.commands: list[list[str]] = []
         self.written: list[bytes] = []
 
     def __call__(self, command: list[str], timeout: float) -> tuple[int, str]:
         self.commands.append(command)
+        for name, error in self.errors.items():
+            if name in command:
+                raise error
         if self.fail == "timeout":
             raise subprocess.TimeoutExpired(command, timeout)
         if self.fail and self.fail in command:
@@ -44,10 +49,15 @@ class Board:
             return 0, "111    PORT9    VCOM0\n222    PORT1    VCOM0\n"
         if "--deviceversion" in command:
             return 0, "NRF52832_xxAA_REV2\n"
+        if "--memrd" in command:
+            return 0, f"0x10000060: {self.mac.replace(':', '')[-8:].upper()} 89ABCDEF   |........|\n"
         return 0, esp_output(self.chip, self.mac)
 
     def steps(self) -> list[str]:
-        names = ("chip_id", "erase_flash", "write_flash", "--com", "--deviceversion", "--eraseall", "--program", "--reset")
+        names = (
+            "chip_id", "erase_flash", "write_flash",
+            "--com", "--deviceversion", "--memrd", "--eraseall", "--program", "--reset",
+        )
         return [name for command in self.commands for name in names if name in command]
 
 
@@ -147,6 +157,27 @@ class RefusalTests(FlashCase):
         self.change(protected=False, usb_instance_ids=["USB-2"])
         self.assert_untouched(self.operate("flash", board), board, "does not match")
 
+    def test_checks_are_made_after_the_wait_for_another_operation(self) -> None:
+        board = Board()
+        real = lab.state_lock
+
+        def lock(path: Path):
+            if path.parent.name == "locks":
+                self.change(needs_human={"reason": "recovery failed"})
+            return real(path)
+
+        with mock.patch.object(lab, "state_lock", lock):
+            self.assert_untouched(self.operate("reset", board), board, "needs a person")
+
+    def test_missing_pyserial_is_found_before_the_board_is_touched(self) -> None:
+        self.operate("flash", Board(), keep=True)
+        board = Board()
+        with mock.patch.object(ciot_flash.importlib.util, "find_spec", return_value=None):
+            self.assert_untouched(self.operate("recover", board), board, "pyserial")
+            self.assert_untouched(self.operate("flash", board, keep=True), board, "pyserial")
+            self.assertEqual(self.operate("flash", board)["result"], "pass")
+        self.assertNotIn("needs_human", self.device())
+
     def test_unusable_image_is_refused_before_the_board_is_touched(self) -> None:
         board = Board()
         self.assert_untouched(self.operate("flash", board, manifest_path=self.build("esp32s3")), board, "built for esp32s3")
@@ -236,6 +267,26 @@ class EspTests(FlashCase):
                 refusal = lab.device_refusal(lab.load_state(self.state), "board", "monitor", "me", None, [])
                 self.assertEqual(refusal[0], 4)
 
+    def test_unfinished_recovery_stops_further_use(self) -> None:
+        self.operate("flash", Board(), keep=True)
+        for error, step, result in (
+            (KeyboardInterrupt(), "write_flash", "blocked"),
+            (KeyboardInterrupt(), "erase_flash", "blocked"),
+            (FileNotFoundError("esptool"), "write_flash", "fail"),
+        ):
+            with self.subTest(step=step, error=error):
+                self.change(needs_human=None)
+                summary = self.operate("recover", Board(errors={step: error}))
+                self.assertEqual((summary["result"], summary["needs_human"]), (result, True))
+                self.assertIn("did not finish", self.device()["needs_human"]["reason"])
+
+    def test_recovery_that_changed_nothing_leaves_the_board_usable(self) -> None:
+        self.operate("flash", Board(), keep=True)
+        for error in (KeyboardInterrupt(), FileNotFoundError("esptool")):
+            summary = self.operate("recover", Board(errors={"chip_id": error}))
+            self.assertEqual((summary["result"], summary["needs_human"]), ("blocked", False))
+            self.assertNotIn("needs_human", self.device())
+
     def test_recovery_without_a_method_is_refused(self) -> None:
         board = Board()
         self.change(recovery="manual")
@@ -273,17 +324,36 @@ class NrfTests(FlashCase):
     def test_flash_uses_the_programmer_of_the_saved_port(self) -> None:
         board = Board()
         self.assertEqual(self.operate("flash", board)["result"], "pass")
-        self.assertEqual(board.steps(), ["--com", "--deviceversion", "--program", "--program", "--reset"])
+        self.assertEqual(board.steps(), ["--com", "--deviceversion", "--memrd", "--program", "--program", "--reset"])
         for command in board.commands[1:]:
             self.assertEqual(command[command.index("--snr") + 1], "222")
-        self.assertIn("softdevice.hex", board.commands[2][board.commands[2].index("--program") + 1])
-        self.assertEqual(self.device()["hardware_id"], "jlink-222")
+        self.assertIn("softdevice.hex", board.commands[3][board.commands[3].index("--program") + 1])
+        self.assertEqual(self.device()["hardware_id"], "nrf-89abcdefcc000001")
+
+    def test_same_programmer_on_another_chip_is_refused(self) -> None:
+        self.operate("flash", Board())
+        board = Board(mac="aa:bb:cc:00:00:02")
+        self.assertEqual(self.operate("erase", board)["result"], "blocked")
+        self.assertNotIn("--eraseall", board.steps())
+
+    def test_lease_covers_the_slowest_recovery(self) -> None:
+        self.operate("flash", Board(), keep=True)
+        limits = []
+        board = Board()
+
+        def tool(command: list[str], timeout: float) -> tuple[int, str]:
+            limits.append(timeout)
+            return board(command, timeout)
+
+        with mock.patch.object(ciot_flash, "run_tool", tool):
+            ciot_flash.operate("recover", "board", "me", "runtime", ESPTOOL, [])
+        self.assertGreater(ciot_flash.OPERATION_SECONDS, sum(limits) + ciot_flash.HEALTH_SECONDS)
 
     def test_recover_never_removes_readback_protection(self) -> None:
         self.operate("flash", Board(), keep=True)
         board = Board()
         self.assertEqual(self.operate("recover", board)["result"], "pass")
-        self.assertEqual(board.steps()[2], "--eraseall")
+        self.assertEqual(board.steps()[3], "--eraseall")
         self.assertFalse([command for command in board.commands if {"--recover", "--rbp"} & set(command)])
 
     def test_image_that_sets_readback_protection_is_refused(self) -> None:
@@ -306,9 +376,17 @@ class Clock:
 
 
 class HealthTests(unittest.TestCase):
-    def wait(self, answers, faults: tuple = ()) -> ciot_flash.Run:
-        """Ask a fake Core. `answers(now)` tells whether it replies at that time."""
+    def wait(self, answers, faults: tuple = (), logs: dict | None = None, lost: dict | None = None) -> ciot_flash.Run:
+        """Ask a fake Core. `answers(now)` tells whether it replies at that time.
+
+        `logs` and `lost` map a time to the text that comes with the next answer or with the loss of the port.
+        """
         clock = Clock()
+        self.clock = clock
+
+        def due(texts: dict | None) -> str:
+            times = [at for at in texts or {} if at <= clock.now]
+            return "".join(texts.pop(at) for at in times)
 
         class Client:
             def __init__(self, *_: object) -> None:
@@ -324,10 +402,18 @@ class HealthTests(unittest.TestCase):
                 if not answers(clock.now):
                     clock.now += 2
                     raise RequestTimeout("silent")
-                return Response("info", 0, "ERR_OK", "")
+                if text := due(lost):
+                    error = TransportError("port lost")
+                    error.logs = text
+                    raise error
+                return Response("info", 0, "ERR_OK", due(logs))
 
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
         run = mock.Mock()
-        run.recorder.faults, run.recorder.boots = list(faults), 0
+        run.recorder = Recorder(Path(folder.name) / "output.log", Redactor())
+        self.addCleanup(run.recorder.close)
+        run.recorder.faults += faults
         protocol = SimpleNamespace(IfaceType=mock.Mock(), DataType=mock.Mock())
         with (
             mock.patch.object(ciot_flash, "CiotClient", Client),
@@ -345,7 +431,16 @@ class HealthTests(unittest.TestCase):
             with self.assertRaises(ciot_flash.Failed):
                 self.wait(answers)
         with self.assertRaises(ciot_flash.Failed):
-            self.wait(lambda now: True, faults=({"kind": "panic"},))
+            self.wait(lambda now: True, faults=({"kind": "panic", "excerpt": [], "pending": 0},))
+
+    def test_restart_while_waiting_starts_the_wait_again(self) -> None:
+        self.wait(lambda now: True, logs={4: "rst:0x1 (POWERON)\n"})
+        self.assertGreaterEqual(self.clock.now, 4 + ciot_flash.STABLE_SECONDS)
+
+    def test_crash_before_the_port_is_lost_is_seen(self) -> None:
+        with self.assertRaisesRegex(ciot_flash.Failed, "crashed"):
+            self.wait(lambda now: True, lost={2: "Guru Meditation Error\n"})
+        self.wait(lambda now: True, lost={2: "bye\n"})
 
 
 if __name__ == "__main__":
