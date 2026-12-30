@@ -12,11 +12,22 @@ python tools/ciot_lab.py scenario run --suite mqtt --device <id> --owner <owner>
 |---|---|
 | `--suite` | Runs every scenario of one suite |
 | `--device`, `--owner` | Registered board and lease owner. Without them, a host program is tested. |
-| `--transport` | How to reach the board: `uart`, the default, or `http` |
+| `--transport` | How to reach the board: `uart`, the default, or `http`. See [Board without UART 0](#board-without-uart-0). |
 | `--profile` | Saved serial profile, or HTTP endpoint with `--transport http`. Programming uses the same serial profile, and `runtime` with `http`. |
 | `--bind` | Address of this host on the test network. Fixtures for a board need it. |
 | `--input NAME=VALUE` | Value that the scenario asks for, for example a free static address |
 | `--reuse-build` | Skips the build when the same commit, without local changes, was already built, and the flash when the board already runs that build |
+
+## Board without UART 0
+
+The testbench speaks CIOT on UART 0. When only the native USB port of an ESP32-S3 is connected, use the network:
+
+1. Create `examples/common/wifi_settings.local.h` in `ciot_c`, as its `docs/testbench.md` says.
+2. Build with `--sdkconfig examples/testbench/esp32/sdkconfig.network` and flash the board. The log on the native USB port shows its address.
+3. Save the address with `local_state.py set-endpoint --protocol http --port 5050 --path /v1/device`.
+4. Run the scenarios with `--transport http`. For ESP32 targets it builds that same configuration.
+
+The address usually comes from DHCP and can change. A board at that address with another `device_id` is refused; then save the new address with `--replace`. The image contains the network password and the API has no authentication, so use a test network only.
 
 ## Order of a run
 
@@ -62,7 +73,7 @@ With several scenarios, the worst result decides: `fail`, then `blocked`, then `
 | `transport` | Optional. `uart` or `http`, when only one works. |
 | `timeout_seconds` | Optional, 600 by default and 3600 at most |
 
-Every step has `do`, and can have `note` and `on` (`board` or `host`) to limit it to one kind of target.
+Every step has `do`, and can have `note`, `on` (`board` or `host`) to limit it to one kind of target, and `transport` (`uart` or `http`) to limit it to one way to reach a board. For example, a board used over `http` is already on the network, so the step that configures its Wi-Fi is only for `uart`. A skipped step changes the numbers of the next ones.
 
 | `do` | Fields | Effect |
 |---|---|---|
@@ -92,20 +103,22 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 
 | Suite | Scenario | Targets | Last result |
 |---|---|---|---|
-| `core` | `core-read` | all with a testbench | Windows, ESP32: `pass` |
+| `core` | `core-read` | all with a testbench | Windows, ESP32, ESP32-S3: `pass` |
 | `core` | `core-busy-host` | Windows, Linux, WSL | Windows: `fail` in every run, [ciot_c#153](https://github.com/ciot-platform/ciot_c/issues/153) |
-| `core` | `core-busy-wifi` | ESP32, ESP32-S3 | not run |
-| `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | ESP32: `pass` |
+| `core` | `core-busy-wifi` | ESP32, ESP32-S3 | ESP32: `fail`, [ciot_c#167](https://github.com/ciot-platform/ciot_c/issues/167). The burst itself passed in 5 of 6 runs. |
+| `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | ESP32, ESP32-S3: `pass` |
 | `uart` | `uart-link` | ESP32, ESP32-S3, nRF52 | ESP32: `pass` |
-| `gpio` | `gpio-output` | see `scenario list` | Windows: `pass`, `simulated`. ESP32: `pass`, `api_reported` |
-| `http` | `http-client` | see `scenario list` | Windows: `pass`, `observed` |
-| `mqtt` | `mqtt-publish` | see `scenario list` | Windows: `pass`, `observed` |
-| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166) |
-| `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155) |
+| `gpio` | `gpio-output` | see `scenario list` | Windows: `pass`, `simulated`. ESP32, ESP32-S3: `pass`, `api_reported` |
+| `http` | `http-client` | see `scenario list` | Windows, ESP32, ESP32-S3: `pass`, `observed` |
+| `mqtt` | `mqtt-publish` | see `scenario list` | Windows, ESP32, ESP32-S3: `pass`, `observed` |
+| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166). ESP32: `fail` in 4 of 10 runs, ESP32-S3: in 1 of 5, partly [ciot_c#169](https://github.com/ciot-platform/ciot_c/issues/169) |
+| `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155). ESP32, ESP32-S3: `pass` |
 | `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
-| `ota` | `ota-esp32` | ESP32, ESP32-S3 | not run |
+| `ota` | `ota-esp32` | ESP32, ESP32-S3 | ESP32: `pass` |
 
-The results are from commit `fafa24e` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and no instrument measured its pins. The scenarios that need Wi-Fi have no result on a board yet, because the test network was not in range. On an ESP32-S3 board with only the native USB port connected, the testbench was flashed and started, but no scenario can run: the testbench speaks CIOT on UART 0 only. No Linux host has been used yet.
+The results are from commits `fafa24e` (0.30.0.2) and `b852111` (0.30.0.3) of `ciot_c`, which are not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and the ESP32-S3 results are from a board with only the native USB port connected, over HTTP. On that board, `uart-link`, `core-busy-wifi`, and `ota-esp32` cannot run, because they need UART 0. No instrument measured the pins. No Linux host has been used yet.
+
+Two of the ESP32 failures of `mqtt-reconfigure` are not explained: the fixture received the packets of the board seconds late, or not at all. The same is true for the one burst that timed out.
 
 Update a row, and the [capability matrix](../capabilities.md) when it is affected, after a run on a new target or with a different result.
 

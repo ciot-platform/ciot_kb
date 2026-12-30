@@ -215,6 +215,7 @@ class RunnerTests(ControlCase):
         super().setUp()
         self.firmware = TestbenchFirmware()
         self.operations: list[str] = []
+        self.configs: list[str | None] = []
         self.operate_result = {"result": "pass", "reasons": [], "bundle": "x"}
         self.change(autonomy={"operations": ["flash", "gpio", "reset"]})
         self.profiles: list[str] = []
@@ -228,9 +229,10 @@ class RunnerTests(ControlCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def build(self, target: str, project: str, seconds: float) -> dict:
+    def build(self, target: str, project: str, seconds: float, config: str | None = None) -> dict:
         self.operations.append("build")
-        path = lab.state_path().parent / "builds" / ciot_build.output_name(target, project, None) / "manifest.json"
+        self.configs.append(config)
+        path = lab.state_path().parent / "builds" / ciot_build.output_name(target, project, config) / "manifest.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         manifest = {"result": "pass", "build_id": BUILD_ID, "source": self.services.repository(), "artifacts": [], "reasons": []}
         path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -266,6 +268,8 @@ class RunnerTests(ControlCase):
         for transport, profile in (("uart", "lab"), ("http", "api")):
             options = runner.Options("esp32", "board", "me", transport=transport, profile=profile)
             if transport == "http":
+                self.assert_blocked(self.play(CONFIGURE, options=options), "no test Wi-Fi network")
+                self.services.wifi = lambda: ("net", "a test value")
                 self.assert_blocked(self.play(CONFIGURE, options=options), "no saved serial profile runtime")
                 self.change(profiles={"runtime": serial})
                 self.firmware.kind = "http"
@@ -273,6 +277,15 @@ class RunnerTests(ControlCase):
             if transport == "uart" or HAS_IDENTITY:
                 self.assertEqual(self.play(CONFIGURE, options=options)["result"], "pass")
                 self.assertEqual(set(self.profiles), {"lab" if transport == "uart" else "runtime"})
+                self.assertEqual(self.configs[-1], runner.NETWORK_CONFIG if transport == "http" else None)
+
+    def test_a_step_can_be_limited_to_one_transport(self) -> None:
+        steps = [{"do": "restart", "transport": "uart"}, {"do": "wait", "seconds": 1}]
+        self.assertEqual(runner.active(steps, "esp32", "uart"), steps)
+        self.assertEqual(runner.active(steps, "esp32", "http"), steps[1:])
+        self.assertEqual(runner.active(steps, "windows", "uart"), steps[1:])
+        with self.assertRaisesRegex(runner.Invalid, "over http"):
+            runner.validate(scenario({"do": "build"}, {**CONFIGURE, "transport": "uart"}), "sample", PROTOCOL)
 
     def test_missing_programmer_is_blocked_before_the_build(self) -> None:
         self.services.program_reasons = lambda target: ["esptool was not found"]

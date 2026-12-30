@@ -12,8 +12,12 @@
     {"do": "send", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}},
     {"do": "read", "iface": "WIFI", "data": "status", "within": 30, "expect": {"status.tcp.state": "TCP_STATE_CONNECTED"}},
     {"do": "send", "iface": "HTTP_SERVER", "data": {"config": {"address": "0.0.0.0", "route": "/v1/device", "port": 8080}}},
-    {"do": "read", "iface": "HTTP_SERVER", "data": "status", "within": 5, "expect": {"status.state": "HTTP_SERVER_STATE_STARTED"}},
+    {"do": "wait", "seconds": 2, "note": "The server status is checked last, so that a wrong one does not hide the burst."},
     {"do": "burst", "iface": "SYS", "data": "info", "count": 5, "min_ok": 1, "min_busy": 1, "over": "WIFI", "port": 8080, "note": "ESP-IDF accepts 7 connections by default."},
-    {"do": "read", "iface": "SYS", "data": "info", "note": "The Core is free again."}
+    {"do": "read", "iface": "SYS", "data": "info", "note": "The Core is free again."},
+    {"do": "read", "iface": "HTTP_SERVER", "data": "status", "within": 5, "expect": {"status.state": "HTTP_SERVER_STATE_STARTED"}}
+  ],
+  "known_issues": [
+    {"issue": "ciot-platform/ciot_c#167", "targets": ["esp32", "esp32s3"], "effect": "The HTTP server status always reports STOPPED.", "seen": "status\\.state is HTTP_SERVER_STATE_STOPPED"}
   ]
 }
