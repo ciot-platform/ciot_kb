@@ -14,7 +14,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -28,6 +28,7 @@ MAX_FAULTS = 10
 LINES_BEFORE, LINES_AFTER = 10, 20
 BOOT_LOOP = 3
 INCOMPLETE_LINE = "<incomplete line omitted>\n"
+LONG_LINE = "<long line omitted>\n"
 STOP_SIGNAL = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
 # The break goes to a whole process group, so the program needs its own.
 PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -57,24 +58,35 @@ class Recorder:
         self.missing = {text: re.compile(text) for text in expected}
         self.faults: list[dict[str, Any]] = []
         self.boots = 0
+        self.starts: deque[dict[str, Any]] = deque(maxlen=BOOT_LOOP)
         self.lines = 0
         self.truncated = False
         self._file = path.open("w", encoding="utf-8", newline="\n")
         self._size = 0
         self._partial = b""
+        self._long = False
         self._recent: deque[str] = deque(maxlen=LINES_BEFORE)
         self._last = ""
 
     def feed(self, data: bytes) -> None:
         *lines, self._partial = (self._partial + data).split(b"\n")
         for line in lines:
-            self._line(line + b"\n")
-        while len(self._partial) > MAX_LINE_BYTES:
-            self._line(self._partial[:MAX_LINE_BYTES] + b"\n")
-            self._partial = self._partial[MAX_LINE_BYTES:]
+            if self._long:
+                self._long = False
+                self._inspect(line.decode("utf-8", errors="replace"), LONG_LINE)
+            else:
+                self._line(line + b"\n")
+        if len(self._partial) > MAX_LINE_BYTES:
+            # A secret can be cut by the limit, so the whole line is inspected but not written.
+            if not self._long:
+                self.lines += 1
+                self._write(LONG_LINE)
+            self._long = True
+            self._inspect(self._partial.decode("utf-8", errors="replace"), LONG_LINE)
+            self._partial = b""
 
     def close(self) -> None:
-        if self._partial:
+        if self._partial and not self._long:
             # It can end inside a secret that is only recognized as a whole.
             self._inspect(self._partial.decode("utf-8", errors="replace"), INCOMPLETE_LINE)
             self._write(INCOMPLETE_LINE)
@@ -92,7 +104,9 @@ class Recorder:
             if fault["pending"]:
                 fault["excerpt"].append(safe.rstrip("\n"))
                 fault["pending"] -= 1
-        self.boots += len(BOOT.findall(text))
+        if boots := len(BOOT.findall(text)):
+            self.boots += boots
+            self.starts.append({"kind": "boot", "line": self.lines, "excerpt": [*self._recent, safe.rstrip("\n")]})
         self.missing = {name: pattern for name, pattern in self.missing.items() if not pattern.search(text)}
         for name, pattern in FAULTS.items():
             if pattern.search(text) and len(self.faults) < MAX_FAULTS:
@@ -118,7 +132,9 @@ class Run:
 
     def __init__(self, kind: str, name: str, redactor: Redactor, expected: Iterable[str], details: dict[str, Any]) -> None:
         self.started = datetime.now(timezone.utc)
-        folder = f"{self.started:%Y%m%dT%H%M%SZ}-{kind}-{name}-{secrets.token_hex(3)}"
+        # The name of a refused run is what the caller typed.
+        safe_name = re.sub(r"[^\w.-]+", "-", name)[:64]
+        folder = f"{self.started:%Y%m%dT%H%M%SZ}-{kind}-{safe_name}-{secrets.token_hex(3)}"
         self.path = lab.state_path().parent / "runs" / folder
         self.path.mkdir(parents=True)
         self.kind = kind
@@ -143,6 +159,7 @@ class Run:
             failed.append(f"{fault['kind']} reported at log line {fault['line']}")
         if recorder.boots >= BOOT_LOOP:
             failed.append(f"boot loop: {recorder.boots} starts in {round(time.monotonic() - self._clock)} s")
+            recorder.faults.extend(recorder.starts)
         if not blocked:
             failed += [f"expected output was not seen: {text}" for text in recorder.missing]
         # A fault that was seen stays a failure, even if the run could not be completed.
@@ -167,8 +184,12 @@ class Run:
         return summary
 
 
-def refused(reason: str) -> dict[str, Any]:
-    return {"result": "blocked", "reasons": [reason]}
+def refused(kind: str, name: str, reason: str, known: Iterable[str] = ()) -> dict[str, Any]:
+    """Keep the evidence of a run that was not allowed to start."""
+    redactor = Redactor()
+    for value in known:
+        redactor.learn_value(value)
+    return Run(kind, name, redactor, [], {"name": name}).finish([], [reason])
 
 
 def find_program(manifest_path: Path, target: str, name: str) -> tuple[dict[str, Any], Path]:
@@ -188,72 +209,126 @@ def find_program(manifest_path: Path, target: str, name: str) -> tuple[dict[str,
     return manifest, path
 
 
-def run_program(
-    target: str, name: str, manifest_path: Path, seconds: float, expected: list[str], known: Iterable[str]
-) -> dict[str, Any]:
-    try:
-        manifest, program = find_program(manifest_path, target, name)
-    except ValueError as error:
-        return refused(str(error))
-    redactor = Redactor()
-    for value in known:
-        redactor.learn_value(value)
-    details = {"target": target, "program": str(program), "source": manifest["source"], "exit_code": None}
-    run = Run("run", name, redactor, expected, details)
-    shutil.copyfile(manifest_path, run.path / "build.json")
-    work = run.path / "work"
-    work.mkdir()
-    # Without a terminal, the C library holds back output that is lost when the program is stopped.
-    buffering = [stdbuf, "-oL", "-eL"] if (stdbuf := shutil.which("stdbuf")) and os.name != "nt" else []
-    failed: list[str] = []
-    blocked: list[str] = []
-    try:
-        process = subprocess.Popen(
+def contain(process: subprocess.Popen[bytes]) -> Callable[[], None]:
+    """Return a function that ends the process and everything it started, even after it exited."""
+    if os.name != "nt":
+        # The process leads its own group, which exists for as long as one member does.
+        def kill_group() -> None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        return kill_group
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not kernel.AssignProcessToJobObject(job, int(process._handle)) and process.poll() is None:  # type: ignore[attr-defined]
+        error = ctypes.WinError(ctypes.get_last_error())
+        process.kill()
+        raise error
+
+    def kill_job() -> None:
+        kernel.TerminateJobObject(job, 1)
+        kernel.CloseHandle(job)
+
+    return kill_job
+
+
+class HostProgram:
+    """One process in its own folder, whose output goes to the recorder of a run."""
+
+    def __init__(self, run: Run, program: Path) -> None:
+        work = run.path / "work"
+        work.mkdir()
+        # Without a terminal, the C library holds back output that is lost when the program is stopped.
+        buffering = [stdbuf, "-oL", "-eL"] if (stdbuf := shutil.which("stdbuf")) and os.name != "nt" else []
+        self.process = subprocess.Popen(
             [*buffering, str(program)],
             cwd=work,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             creationflags=PROCESS_GROUP,
+            start_new_session=os.name != "nt",
         )
+        self._kill_all = contain(self.process)
+        self._recorder = run.recorder
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        assert self.process.stdout is not None
+        while data := self.process.stdout.read1(65536):  # type: ignore[attr-defined]
+            with self._lock:
+                if self._stopped:
+                    return
+                self._recorder.feed(data)
+
+    def stop(self) -> None:
+        """End the program and its children, and wait until all of their output is recorded."""
+        if self.process.poll() is None:
+            try:
+                # On Windows, a console break lets the C runtime write out what it still holds; terminate() does not.
+                if os.name == "nt":
+                    self.process.send_signal(STOP_SIGNAL)
+                else:
+                    os.killpg(self.process.pid, STOP_SIGNAL)
+            except OSError:
+                self.process.terminate()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        self._kill_all()
+        self.process.wait()
+        # On Linux, a child that made its own session escapes and can keep the pipe open.
+        self._reader.join(timeout=10)
+        with self._lock:
+            self._stopped = True
+
+
+def run_program(
+    target: str, name: str, manifest_path: Path, seconds: float, expected: list[str], known: Iterable[str]
+) -> dict[str, Any]:
+    try:
+        manifest, program = find_program(manifest_path, target, name)
+    except ValueError as error:
+        return refused("run", name, str(error), known)
+    redactor = Redactor()
+    for value in known:
+        redactor.learn_value(value)
+    details = {"target": target, "program": str(program), "source": manifest["source"], "exit_code": None}
+    run = Run("run", name, redactor, expected, details)
+    shutil.copyfile(manifest_path, run.path / "build.json")
+    failed: list[str] = []
+    blocked: list[str] = []
+    try:
+        host = HostProgram(run, program)
     except OSError as error:
         return run.finish(failed, [f"the program could not start: {error}"])
-
-    def read() -> None:
-        assert process.stdout is not None
-        while data := process.stdout.read1(65536):
-            run.recorder.feed(data)
-
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
     try:
-        details["exit_code"] = process.wait(timeout=seconds)
-        if process.returncode:
-            failed.append(f"the program ended with exit code {process.returncode}")
+        details["exit_code"] = host.process.wait(timeout=seconds)
+        if host.process.returncode:
+            failed.append(f"the program ended with exit code {host.process.returncode}")
     except subprocess.TimeoutExpired:
         pass
     except KeyboardInterrupt:
         blocked.append("the run was interrupted")
     finally:
-        stop(process)
-        reader.join(timeout=5)
+        host.stop()
     details["stopped_after_timeout"] = details["exit_code"] is None and not blocked
     return run.finish(failed, blocked)
-
-
-def stop(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        # On Windows, a console break lets the C runtime write out what it still holds; terminate() does not.
-        process.send_signal(STOP_SIGNAL)
-    except OSError:
-        process.terminate()
-    try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
 
 
 def monitor_device(
@@ -264,9 +339,9 @@ def monitor_device(
     serial = device.get("profiles", {}).get(profile, {}).get("serial", {})
     port = serial.get("port")
     if refusal := lab.device_refusal(state, device_id, "monitor", owner, port, []):
-        return refused(refusal[1])
+        return refused("monitor", device_id, refusal[1], known)
     if not port:
-        return refused(f"device {device_id} has no saved serial profile {profile}")
+        return refused("monitor", device_id, f"device {device_id} has no saved serial profile {profile}", known)
     details = {
         "device": {
             "id": device_id,
