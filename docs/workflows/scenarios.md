@@ -92,12 +92,12 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 
 | Suite | Scenario | Targets | Last result |
 |---|---|---|---|
-| `core` | `core-read` | all with a testbench | Windows: `pass` |
+| `core` | `core-read` | all with a testbench | Windows, ESP32: `pass` |
 | `core` | `core-busy-host` | Windows, Linux, WSL | Windows: `fail` in every run, [ciot_c#153](https://github.com/ciot-platform/ciot_c/issues/153) |
 | `core` | `core-busy-wifi` | ESP32, ESP32-S3 | not run |
-| `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | not run |
-| `uart` | `uart-link` | ESP32, ESP32-S3, nRF52 | not run |
-| `gpio` | `gpio-output` | see `scenario list` | Windows: `pass`, `simulated` |
+| `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | ESP32: `pass` |
+| `uart` | `uart-link` | ESP32, ESP32-S3, nRF52 | ESP32: `pass` |
+| `gpio` | `gpio-output` | see `scenario list` | Windows: `pass`, `simulated`. ESP32: `pass`, `api_reported` |
 | `http` | `http-client` | see `scenario list` | Windows: `pass`, `observed` |
 | `mqtt` | `mqtt-publish` | see `scenario list` | Windows: `pass`, `observed` |
 | `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166) |
@@ -105,7 +105,7 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 | `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
 | `ota` | `ota-esp32` | ESP32, ESP32-S3 | not run |
 
-The Windows results are from commit `fafa24e` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. No board and no Linux host has been used yet.
+The results are from commit `fafa24e` of `ciot_c` (0.30.0.2), which is not on the `develop` branch yet. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and no instrument measured its pins. The scenarios that need Wi-Fi have no result on a board yet, because the test network was not in range. On an ESP32-S3 board with only the native USB port connected, the testbench was flashed and started, but no scenario can run: the testbench speaks CIOT on UART 0 only. No Linux host has been used yet.
 
 Update a row, and the [capability matrix](../capabilities.md) when it is affected, after a run on a new target or with a different result.
 
