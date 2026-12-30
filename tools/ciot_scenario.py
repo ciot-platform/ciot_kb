@@ -306,7 +306,14 @@ def validate(scenario: Any, stem: str, protocol: Any) -> None:
     inputs = scenario.get("inputs", {})
     require(isinstance(inputs, dict) and all(isinstance(text, str) and text for text in inputs.values()), "inputs need a description")
     for issue in scenario.get("known_issues", []):
-        require(isinstance(issue, dict) and set(issue) == {"issue", "targets", "effect"}, "known_issues need issue, targets, and effect")
+        require(
+            isinstance(issue, dict) and set(issue) - {"seen"} == {"issue", "targets", "effect"},
+            "known_issues need issue, targets, and effect",
+        )
+        try:
+            re.compile(issue.get("seen", ""))
+        except (re.error, TypeError):
+            raise Invalid("seen of known_issues is not a regular expression") from None
         require(re.fullmatch(r"[\w.-]+/[\w.-]+#\d+", str(issue["issue"])), f"invalid issue {issue['issue']}")
     steps, cleanup = scenario["steps"], scenario.get("cleanup", [])
     require(isinstance(steps, list) and isinstance(cleanup, list) and steps, "steps and cleanup must be lists")

@@ -13,7 +13,7 @@ ESP32 build, UART programming, execution/monitoring, Core interfaces, network in
 
 ## Build
 
-Use the configured ESP-IDF extension task or `idf.py` with the ESP32 example and an explicit build directory.
+Use [`ciot_lab.py build`](../workflows/firmware-build.md), which finds ESP-IDF by itself and records what was built. For interactive work, the configured ESP-IDF extension task or `idf.py` with an explicit build directory also works.
 
 Canonical sources:
 
@@ -27,8 +27,8 @@ Canonical sources:
 1. Resolve the saved local port profile.
 2. Stop any monitor or serial client using it.
 3. Build before programming unless an existing validated artifact was explicitly selected.
-4. Program over UART and then reset/start the target.
-5. Open the monitor using the same saved profile.
+4. Program over UART with [`ciot_lab.py flash`](../workflows/firmware-flash.md), which also restarts the target.
+5. Record the output with [`ciot_lab.py monitor`](../workflows/run-evidence.md), or run a [scenario](../workflows/scenarios.md).
 
 The skill must not substitute another detected port when the saved port is unavailable.
 

@@ -6,7 +6,7 @@
   "targets": ["windows", "linux", "wsl"],
   "timeout_seconds": 900,
   "known_issues": [
-    {"issue": "ciot-platform/ciot_c#153", "targets": ["windows", "linux", "wsl"], "effect": "The answer of an accepted request goes to another client, and its owner gets nothing."}
+    {"issue": "ciot-platform/ciot_c#153", "targets": ["windows", "linux", "wsl"], "effect": "The answer of an accepted request goes to another client, and its owner gets nothing.", "seen": "^step 3 \\(burst\\): (unexpected answers: ((, )?(TimeoutError|answer to request \\d+, error 0))+$|\\d+ requests got no answer$)"}
   ],
   "steps": [
     {"do": "build"},

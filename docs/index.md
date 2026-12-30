@@ -18,6 +18,7 @@
 - [Hardware control](workflows/hardware-control.md)
 - [Network fixtures](workflows/network-fixtures.md)
 - [Scenarios](workflows/scenarios.md)
+- [Issue validation](workflows/issue-validation.md)
 
 ## CIOT architecture
 

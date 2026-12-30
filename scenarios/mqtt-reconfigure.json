@@ -5,7 +5,7 @@
   "covers": "A connected MQTT client that is moved to another broker stays connected there and answers requests.",
   "known_issues": [
     {"issue": "ciot-platform/ciot_c#132", "targets": ["esp32", "esp32s3"], "effect": "The client sometimes stays stopped after a new configuration."},
-    {"issue": "ciot-platform/ciot_c#166", "targets": ["windows", "linux", "wsl"], "effect": "The client is reported as disconnected when the old connection closes after the new one is up."}
+    {"issue": "ciot-platform/ciot_c#166", "targets": ["windows", "linux", "wsl"], "effect": "The client is reported as disconnected when the old connection closes after the new one is up.", "seen": "^step 15 \\(read\\): status\\.state is MQTT_CLIENT_STATE_DISCONNECTED"}
   ],
   "targets": ["windows", "linux", "wsl", "esp32", "esp32s3"],
   "timeout_seconds": 1800,
