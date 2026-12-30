@@ -91,6 +91,19 @@ def eim_files() -> list[Path]:
     return [Path.home() / ".espressif" / "tools" / "eim_idf.json"]
 
 
+def idf_compilers(folder: str) -> list[str]:
+    """List the ESP32 family targets whose compiler is on the PATH or in the tools folder of an installation."""
+    # The Installation Manager points at the folder with the tools, and IDF_TOOLS_PATH at the one above it.
+    installed = {
+        path.stem
+        for root in (Path(folder), Path(folder) / "tools")
+        for path in root.glob("xtensa-*/*/*/bin/xtensa-*-elf-gcc*")
+        if path.suffix in ("", ".exe")
+    }
+    names = {target: f"xtensa-{target}-elf-gcc" for target in ("esp32", "esp32s3")}
+    return [target for target, name in names.items() if name in installed or lab.command_path(name)]
+
+
 def find_idf(files: list[Path]) -> list[dict[str, Any]]:
     """List ESP-IDF installations. The active one, or the one selected in the manager, is first."""
     found: list[dict[str, Any]] = []
@@ -98,9 +111,13 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
     if active and (Path(active) / "tools" / "idf.py").is_file() and not is_esp8266_sdk(Path(active)):
         environment = os.environ.get("IDF_PYTHON_ENV_PATH", "")
         python = Path(environment) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        found.append(
-            {"path": active, "selected": True, "python": str(python) if environment else "", "activation_script": ""}
-        )
+        found.append({
+            "path": active,
+            "selected": True,
+            "python": str(python) if environment else "",
+            "activation_script": "",
+            "tools_path": os.environ.get("IDF_TOOLS_PATH") or str(Path.home() / ".espressif"),
+        })
     for file in files:
         try:
             data = json.loads(file.read_text(encoding="utf-8"))
@@ -110,6 +127,7 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
                     "selected": item["id"] == data.get("idfSelectedId"),
                     "python": item.get("python", ""),
                     "activation_script": item.get("activationScript", ""),
+                    "tools_path": item.get("idfToolsPath", ""),
                 }
                 for item in data["idfInstalled"]
             ]
@@ -123,6 +141,7 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
             found.append(entry)
     for entry in found:
         entry["version"] = idf_version(Path(entry["path"]))
+        entry["compilers"] = idf_compilers(entry["tools_path"]) if entry["tools_path"] else []
     return found
 
 
@@ -130,8 +149,9 @@ def find_esptool(idf: list[dict[str, Any]]) -> list[str] | None:
     command = lab.find_esptool()
     if command:
         return command
-    pythons = (entry["python"] for entry in idf if entry["python"] and Path(entry["python"]).is_file())
-    return next(([python, "-m", "esptool"] for python in pythons), None)
+    # An environment can exist without the module, so it has to answer.
+    commands = ([entry["python"], "-m", "esptool"] for entry in idf if entry["python"] and Path(entry["python"]).is_file())
+    return next((command for command in commands if command_output([*command, "version"])), None)
 
 
 def find_esp8266_sdk() -> str:
@@ -236,7 +256,13 @@ def build_reasons(target: str, context: Context) -> list[str]:
         )
     elif target in ESP_TARGETS:
         if not context.tools["esp_idf"]:
-            reasons.append("ESP-IDF was not found (IDF_PATH or the Espressif Installation Manager)")
+            return [*reasons, "ESP-IDF was not found (IDF_PATH or the Espressif Installation Manager)"]
+        # Builds use the first one.
+        idf = context.tools["esp_idf"][0]
+        if not idf["python"] or not Path(idf["python"]).is_file():
+            reasons.append(f"the Python environment of ESP-IDF {idf['version']} was not found; run its install or activation script")
+        if target not in idf["compilers"]:
+            reasons.append(f"ESP-IDF {idf['version']} has no compiler for {target}")
     else:
         reasons += missing(
             context, gnu_arm="arm-none-eabi-gcc", make="Make", nrf5_sdk_17="nRF5 SDK 17 (NRF_PATH/nRF5_SDK_17)"
@@ -273,6 +299,7 @@ def capability_reasons(device: dict[str, Any], *names: str) -> list[str]:
 
 
 def port_reasons(device: dict[str, Any], ports: list[dict[str, str]], state: dict[str, Any], context: Context) -> list[str]:
+    """Tell why the saved port cannot be used. It also selects the J-Link of an nRF52 board."""
     if context.ports_error:
         return [f"serial ports could not be listed: {context.ports_error}"]
     if not device.get("usb_instance_ids"):
@@ -282,12 +309,16 @@ def port_reasons(device: dict[str, Any], ports: list[dict[str, str]], state: dic
     for port in ports:
         if owner := lab.protected_port_owner(state, port):
             return [f"port {port['port']} belongs to protected device {owner[0]}"]
+    selected = device.get("profiles", {}).get("runtime", {}).get("serial", {}).get("port", "")
+    if not selected:
+        return ["no runtime serial profile is saved"]
+    if not any(lab.port_matches_path(port, selected) for port in ports):
+        return [f"saved runtime port {selected} is not a connected port of the device"]
     return []
 
 
 def transport_report(
     device: dict[str, Any],
-    ports: list[dict[str, str]],
     port_problems: list[str],
     endpoints: list[dict[str, Any]],
     context: Context,
@@ -301,11 +332,6 @@ def transport_report(
     uart = capability_reasons(device, "ciot-uart") + client + port_problems
     if not packages["pyserial"]:
         uart.append("Python package pyserial is not installed")
-    selected = device.get("profiles", {}).get("runtime", {}).get("serial", {}).get("port", "")
-    if not selected:
-        uart.append("no runtime serial profile is saved")
-    elif not port_problems and not any(lab.port_matches_path(port, selected) for port in ports):
-        uart.append(f"saved runtime port {selected} is not a connected port of the device")
     report = {"uart": verdict(uart)}
 
     for name in ("http", "mqtt"):
@@ -396,7 +422,7 @@ def device_report(device_id: str, device: dict[str, Any], state: dict[str, Any],
 
     port_problems = port_reasons(device, ports, state, context)
     endpoints = [endpoint_report(name, item, context) for name, item in sorted(device.get("endpoints", {}).items())]
-    transports = transport_report(device, ports, port_problems, endpoints, context)
+    transports = transport_report(device, port_problems, endpoints, context)
     report["endpoints"] = endpoints
     report["transports"] = transports
     report["operations"] = {
