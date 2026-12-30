@@ -17,6 +17,7 @@
 - [Run evidence](workflows/run-evidence.md)
 - [Hardware control](workflows/hardware-control.md)
 - [Network fixtures](workflows/network-fixtures.md)
+- [Scenarios](workflows/scenarios.md)
 
 ## CIOT architecture
 

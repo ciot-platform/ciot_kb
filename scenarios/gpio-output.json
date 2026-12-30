@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "name": "gpio-output",
+  "suite": "gpio",
+  "covers": "Two outputs are configured through the API, change one at a time, and report their state.",
+  "targets": ["windows", "linux", "wsl", "esp32", "esp32s3", "nrf52-pca10040"],
+  "timeout_seconds": 1800,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "gpio_configure", "pins": {"${pin1}": "output", "${pin2}": "output"}},
+    {"do": "gpio_set", "pins": {"${pin1}": "high", "${pin2}": "low"}},
+    {"do": "gpio_set", "pins": {"${pin1}": "low", "${pin2}": "high"}},
+    {"do": "gpio_set", "pins": {"${pin2}": "blinking"}}
+  ]
+}

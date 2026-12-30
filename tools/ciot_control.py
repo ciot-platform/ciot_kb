@@ -39,21 +39,20 @@ HOST_RESTART = "host programs do not come back after a SYS restart; run them aga
 
 
 def board_transport(
-    action: str, device_id: str, owner: str | None, kind: str, profile: str | None, pins: list[int]
+    operation: str, device_id: str, owner: str | None, kind: str, profile: str | None, pins: list[int]
 ) -> tuple[dict[str, Any], Transport]:
-    """Return the device and an unopened transport, only if this session may run the action.
+    """Return the device and an unopened transport, only if this session may run the operation.
 
-    The lease is extended over an action that changes something.
+    The lease is extended over an operation that changes something.
     """
     path = lab.state_path()
     with lab.state_lock(path):
         state = lab.load_state(path)
         device = state["devices"].get(device_id, {})
-        operation = OPERATIONS[action]
         serial = device.get("profiles", {}).get(profile or "runtime", {}).get("serial", {}) if kind == "uart" else {}
         if refusal := lab.device_refusal(state, device_id, operation, owner, serial.get("port"), pins):
             raise Refused(refusal[1])
-        if action == "restart" and device["target"] in lab.HOST_TARGETS:
+        if operation == "reset" and device["target"] in lab.HOST_TARGETS:
             raise Refused(HOST_RESTART)
         if operation not in lab.READ_OPERATIONS:
             lease = lab.active_lease(state, device_id)
@@ -91,20 +90,31 @@ class Session:
 
         def record() -> bytes:
             # The recorder needs the text before redaction to find faults and boot messages.
-            run.recorder.feed(take_log())
+            # Without a log, it may be in use by the thread that reads a host program.
+            if data := take_log():
+                run.recorder.feed(data)
             return b""
 
         client.transport.take_log = record  # type: ignore[method-assign]
 
-    def ask(self, iface: int, request: Any, timeout: float | None = None) -> Response:
-        """Send a request, or read data when `request` is a data type."""
+    def exchange(
+        self, iface: int, request: Any, timeout: float | None = None, client: CiotClient | None = None
+    ) -> Response:
+        """Send a request, or read data when `request` is a data type. The answer can be an error."""
         if iface not in self.ids:
             raise Refused(f"the firmware has no {self.types.Name(iface)} interface")
+        client = client or self.client
         if isinstance(request, int):
-            response = self.client.get_data(self.ids[iface], iface, request, timeout)
+            response = client.get_data(self.ids[iface], iface, request, timeout)
         else:
-            response = self.client.request(self.ids[iface], iface, self.client.protocol.MsgData(**request), timeout)
+            response = client.request(self.ids[iface], iface, request, timeout)
         self.run.add_message(response.message)
+        return response
+
+    def ask(self, iface: int, request: Any, timeout: float | None = None) -> Response:
+        if isinstance(request, dict):
+            request = self.client.protocol.MsgData(**request)
+        response = self.exchange(iface, request, timeout)
         if not response.ok:
             raise Failed(f"{self.types.Name(iface)} answered {response.error_name}")
         return response
@@ -296,7 +306,7 @@ def locked_control(
         if len(pins) > MAX_PINS:
             raise Refused(f"at most {MAX_PINS} pins can be used")
         if device_id is not None:
-            device, transport = board_transport(action, device_id, owner, kind, profile, sorted(pins))
+            device, transport = board_transport(OPERATIONS[action], device_id, owner, kind, profile, sorted(pins))
         elif action == "restart":
             raise Refused(HOST_RESTART)
         elif urllib.parse.urlsplit(url).hostname not in LOOPBACK:

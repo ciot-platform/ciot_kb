@@ -7,8 +7,10 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -55,6 +57,17 @@ def artifact(path: Path, role: str, **details: Any) -> dict[str, Any]:
     if not path.is_file():
         raise BuildFailed(f"the build reported success but did not produce {path.name}")
     return {"role": role, "path": str(path), "size": path.stat().st_size, "sha256": sha256(path), **details}
+
+
+def kill_tree(process: subprocess.Popen[str]) -> None:
+    """End a build tool together with the compilers it started."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def output_name(target: str, project: str, sdkconfig: str | None) -> str:
@@ -131,8 +144,9 @@ def local_secrets(source: Path) -> list[str]:
 class Builder:
     def __init__(
         self, target: str, source: Path, project: Path, sdkconfig: Path | None, output: Path, tools: dict[str, Any],
-        build_id: str,
+        build_id: str, seconds: float | None = None,
     ):
+        self.deadline = time.monotonic() + seconds if seconds else None
         self.target = target
         self.build_id = build_id
         self.source = source
@@ -156,19 +170,38 @@ class Builder:
     def run(self, step: str, command: list[str], cwd: Path | None = None) -> str:
         """Run one step, append its redacted output to the log, and return that output."""
         lines: list[str] = []
+        expired = threading.Event()
         with self.log.open("a", encoding="utf-8") as log:
             log.write(self.clean(f"$ {subprocess.list2cmdline(command)}\n"))
             try:
                 process = subprocess.Popen(
                     command, cwd=cwd, env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                    start_new_session=os.name != "nt",
                 )
             except OSError as error:
                 raise BuildBlocked(f"{step} could not start: {error}") from error
-            with process:
-                for line in process.stdout or []:
-                    lines.append(self.clean(line))
-                    log.write(lines[-1])
+            timer = None
+            if self.deadline is not None:
+                def expire() -> None:
+                    expired.set()
+                    kill_tree(process)
+
+                timer = threading.Timer(max(0.0, self.deadline - time.monotonic()), expire)
+                timer.start()
+            try:
+                with process:
+                    for line in process.stdout or []:
+                        lines.append(self.clean(line))
+                        log.write(lines[-1])
+            except BaseException:
+                kill_tree(process)
+                raise
+            finally:
+                if timer:
+                    timer.cancel()
+        if expired.is_set():
+            raise BuildBlocked(f"{step} did not finish in the time that was left")
         if process.returncode:
             raise BuildFailed(f"{step} failed with exit code {process.returncode}")
         return "".join(lines)
@@ -230,13 +263,24 @@ class Builder:
         else:
             command = ["bash", script, "-e"]
         try:
-            result = subprocess.run(
-                command, env=self.environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            process = subprocess.Popen(
+                command, env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, start_new_session=os.name != "nt",
             )
         except OSError as error:
             raise BuildBlocked(f"the ESP-IDF environment could not be loaded: {error}") from error
-        values = dict(line.split("=", 1) for line in result.stdout.splitlines() if re.match(r"[A-Z_]+=", line))
-        if result.returncode or not values.get("PATH"):
+        with process:
+            try:
+                left = None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+                output = process.communicate(timeout=left)[0]
+            except subprocess.TimeoutExpired:
+                kill_tree(process)
+                raise BuildBlocked("the ESP-IDF environment did not load in the time that was left") from None
+            except BaseException:
+                kill_tree(process)
+                raise
+        values = dict(line.split("=", 1) for line in output.splitlines() if re.match(r"[A-Z_]+=", line))
+        if process.returncode or not values.get("PATH"):
             raise BuildBlocked(f"the ESP-IDF environment could not be loaded from {script}")
         values.pop("SYSTEM_PATH", None)
         values["PATH"] = values["PATH"] + os.pathsep + self.environment.get("PATH", "")
@@ -343,7 +387,8 @@ def is_program(path: Path) -> bool:
 
 
 def build(
-    target: str, project: str, sdkconfig: str | None, tools: dict[str, Any], repository: Callable[[], dict[str, Any]]
+    target: str, project: str, sdkconfig: str | None, tools: dict[str, Any], repository: Callable[[], dict[str, Any]],
+    seconds: float | None = None,
 ) -> dict[str, Any]:
     """Build from an empty directory and return the manifest, which is also saved next to the log."""
     before = repository()
@@ -358,7 +403,7 @@ def build(
         # The random part tells apart builds of one commit, which can differ in configuration or local changes.
         # The ESP8266 makefile does not pass an ID to the firmware.
         build_id = "" if target == "esp8266" else f"{before['commit'][:8]}-{secrets.token_hex(4)}"
-        builder = Builder(target, source, project_path, config_path, output, tools, build_id)
+        builder = Builder(target, source, project_path, config_path, output, tools, build_id, seconds)
         configurations = [config_path or project_path / "sdkconfig"]
         started = time.time()
         result, reasons, artifacts, inputs = "pass", [], [], ""

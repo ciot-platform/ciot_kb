@@ -5,6 +5,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -66,6 +67,21 @@ class LifecycleTests(FixtureCase):
         self.assertEqual((code, result["fixtures"][0]["was_running"]), (0, True))
         self.assertFalse(fixtures.reachable("127.0.0.1", item["port"]))
         self.assertEqual(self.lab("status")[1]["fixtures"], [])
+
+    def test_interrupted_start_leaves_no_process(self) -> None:
+        started = []
+        popen = subprocess.Popen
+
+        def record(*args, **options):
+            started.append(popen(*args, **options))
+            return started[-1]
+
+        with mock.patch.object(fixtures.subprocess, "Popen", record), mock.patch.object(
+            fixtures.time, "sleep", side_effect=KeyboardInterrupt
+        ), self.assertRaises(KeyboardInterrupt):
+            fixtures.start("http", "me", "127.0.0.1", 0, 30, [])
+        self.assertIsNotNone(started[0].returncode)
+        self.assertEqual(list(fixtures.fixtures_path().iterdir()), [])
 
     def test_other_sessions_cannot_change_or_stop_it(self) -> None:
         item = self.start("http")
