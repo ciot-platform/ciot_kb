@@ -461,6 +461,25 @@ class RunnerTests(ControlCase):
         runner.run_scenario(value, options, self.services)
         self.assertIn("build", self.operations)
 
+    def test_only_the_first_flash_forgets_the_faults_seen_so_far(self) -> None:
+        real = runner.Runner.program_board
+
+        def program_board(self: runner.Runner, operation: str, details: dict) -> None:
+            self.run.recorder.feed(b"Guru Meditation Error: Core 0 panic'ed\n")
+            real(self, operation, details)
+
+        with mock.patch.object(runner.Runner, "program_board", program_board):
+            result = self.play(CONFIGURE)
+            again = self.play(CONFIGURE, {"do": "deploy"})
+        # The restart of the cleanup comes after the firmware under test, so its fault counts.
+        self.assertEqual((result["result"], len(result["faults"])), ("fail", 1))
+        self.assertEqual(result["steps"][1]["details"]["faults_of_previous_firmware"], 1)
+        self.assertEqual((again["result"], len(again["faults"])), ("fail", 2))
+
+    def test_only_the_boards_with_a_network_build_use_it(self) -> None:
+        for target, expected in (("esp32", runner.NETWORK_CONFIG), ("esp32s3", runner.NETWORK_CONFIG), ("esp8266", None)):
+            self.assertEqual(runner.configuration(runner.Options(target, "board", "me", transport="http")), expected)
+
 
 class TestbenchFirmware(Firmware):
     __test__ = False

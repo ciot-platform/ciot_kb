@@ -3,7 +3,7 @@
   "name": "gpio-output",
   "suite": "gpio",
   "covers": "Two outputs are configured through the API, change one at a time, and report their state.",
-  "targets": ["windows", "linux", "wsl", "esp32", "esp32s3", "nrf52-pca10040"],
+  "targets": ["windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040"],
   "timeout_seconds": 1800,
   "steps": [
     {"do": "build"},

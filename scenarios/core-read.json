@@ -3,7 +3,7 @@
   "name": "core-read",
   "suite": "core",
   "covers": "Core and SYS report what is running, and a request for data that does not exist gets an error instead of silence.",
-  "targets": ["windows", "linux", "wsl", "esp32", "esp32s3", "nrf52-pca10040"],
+  "targets": ["windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040"],
   "timeout_seconds": 1800,
   "steps": [
     {"do": "build"},

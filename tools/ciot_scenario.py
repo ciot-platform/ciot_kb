@@ -30,6 +30,7 @@ SCHEMA = 1
 TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040")
 # Joins the Wi-Fi network by itself, so the board can be reached over HTTP.
 NETWORK_CONFIG = "examples/testbench/esp32/sdkconfig.network"
+NETWORK_TARGETS = ("esp32", "esp32s3")
 # The testbench is the only firmware that every scenario can rely on.
 TESTBENCH = {
     "windows": "examples/testbench/host",
@@ -37,6 +38,7 @@ TESTBENCH = {
     "wsl": "examples/testbench/host",
     "esp32": "examples/testbench/esp32",
     "esp32s3": "examples/testbench/esp32",
+    "esp8266": "examples/testbench/esp8266",
     "nrf52-pca10040": "examples/testbench/nrf",
 }
 MAX_SECONDS, CLEANUP_SECONDS, REQUEST_SECONDS = 3600, 60, 5.0
@@ -474,7 +476,7 @@ class Options:
 
 
 def configuration(options: Options) -> str | None:
-    return NETWORK_CONFIG if options.transport == "http" and options.target in ESP_TARGETS else None
+    return NETWORK_CONFIG if options.transport == "http" and options.target in NETWORK_TARGETS else None
 
 
 def manifest_path(options: Options) -> Path:
@@ -905,8 +907,11 @@ class Runner:
             if self.running_build() == manifest["build_id"]:
                 details["already_on_board"] = True
                 return
-        self.touched = True
+        first, self.touched = not self.touched, True
         self.program_board("flash", details)
+        if first and (faults := self.run.recorder.forget_faults()):
+            # The log shows them, but they belong to the image that was on the board before.
+            details["faults_of_previous_firmware"] = faults
         self.connect(self.open_transport("read", []))
 
     def require_build(self, manifest: dict[str, Any]) -> None:
