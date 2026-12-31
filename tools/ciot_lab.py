@@ -40,6 +40,8 @@ BUILD_TARGETS = tuple(DEFAULT_PROJECTS)
 PROGRAMMING = {"flash", "erase", "reset", "recover"}
 DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
 VERSION = re.compile(r"\d+\.\d+(?:\.\d+)*[a-z]?")
+# ciot_c builds with ESP-IDF 5 only: ciot-platform/ciot_c#172.
+SUPPORTED_IDF_MAJOR = "5"
 EXIT_CODES = {"pass": 0, "blocked": 5, "needs_human": 5, "not_applicable": 5, "fail": 6}
 MAX_RUN_SECONDS = 3600
 
@@ -50,11 +52,12 @@ def host_target() -> str:
     return "wsl" if "microsoft" in platform.release().lower() else "linux"
 
 
-def command_output(command: list[str], timeout: float = 20.0) -> str:
+def command_output(command: list[str], timeout: float = 20.0, **environment: str) -> str:
     """Return the output of a read-only command, or an empty string when it fails."""
     try:
         result = subprocess.run(
-            command, capture_output=True, text=True, errors="replace", check=False, timeout=timeout, stdin=subprocess.DEVNULL
+            command, capture_output=True, text=True, errors="replace", check=False, timeout=timeout,
+            stdin=subprocess.DEVNULL, env={**os.environ, **environment},
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -126,6 +129,7 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
         python = Path(environment) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         found.append({
             "path": active,
+            "active": True,
             "selected": True,
             "python": str(python) if environment else "",
             "activation_script": "",
@@ -148,6 +152,9 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
             continue
         known = {os.path.normcase(entry["path"]) for entry in found}
         for entry in sorted(entries, key=lambda item: not item["selected"]):
+            if found and not found[0]["python"] and os.path.normcase(entry["path"]) == os.path.normcase(found[0]["path"]):
+                # Only IDF_PATH was set, without the rest of the environment.
+                found[0].update({key: entry[key] for key in ("python", "activation_script", "tools_path")})
             if os.path.normcase(entry["path"]) in known or not (Path(entry["path"]) / "tools" / "idf.py").is_file():
                 continue
             entry["selected"] = entry["selected"] and not found
@@ -156,6 +163,14 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
         entry["version"] = idf_version(Path(entry["path"]))
         entry["compilers"] = idf_compilers(entry["tools_path"]) if entry["tools_path"] else []
     return found
+
+
+def order_idf(entries: list[dict[str, Any]], wanted: str) -> list[dict[str, Any]]:
+    """Put the installation for the builds first: the wanted version, then the active one, then a supported one."""
+    for entry in entries:
+        entry["supported"] = entry["version"].partition(".")[0] == SUPPORTED_IDF_MAJOR
+        entry["wanted"] = bool(wanted) and f"{entry['version']}.".startswith(f"{wanted}.")
+    return sorted(entries, key=lambda item: (not item["wanted"], not item.get("active"), not item["supported"]))
 
 
 def find_esptool(idf: list[dict[str, Any]]) -> list[str] | None:
@@ -175,6 +190,15 @@ def find_esp8266_sdk() -> str:
     return ""
 
 
+def find_esp8266_python(sdk: str) -> list[str] | None:
+    """Return a Python that has the packages of the SDK, which are older than those of ESP-IDF."""
+    if not sdk:
+        return None
+    check = [str(Path(sdk) / "tools" / "check_python_dependencies.py"), "-r", str(Path(sdk) / "requirements.txt")]
+    names = [os.environ.get("ESP8266_PYTHON", ""), lab.command_path("python3"), lab.command_path("python")]
+    return next(([name] for name in names if name and command_output([name, *check], IDF_PATH=sdk)), None)
+
+
 def find_nrf_sdk() -> str:
     root = os.environ.get("NRF_PATH")
     path = Path(root) / "nRF5_SDK_17" if root else None
@@ -189,15 +213,19 @@ def package_version(name: str) -> str:
 
 
 def find_tools() -> dict[str, Any]:
-    idf = find_idf(eim_files())
+    wanted = os.environ.get("CIOT_IDF_VERSION", "")
+    idf = order_idf(find_idf(eim_files()), wanted)
+    esp8266_sdk = find_esp8266_sdk()
     return {
         "cmake": tool(first_path("cmake"), "--version"),
         "c_compiler": tool(first_path("gcc", "cc", "clang"), "-dumpfullversion"),
         "make": tool(first_path("make", "mingw32-make"), "--version"),
         "ninja": tool(first_path("ninja"), "--version"),
         "esp_idf": idf,
+        "esp_idf_wanted": wanted,
         "esptool": tool(find_esptool(idf), "version"),
-        "esp8266_rtos_sdk": {"path": find_esp8266_sdk(), "version": ""},
+        "esp8266_rtos_sdk": {"path": esp8266_sdk, "version": ""},
+        "esp8266_python": tool(find_esp8266_python(esp8266_sdk), "--version"),
         "xtensa_lx106_gcc": tool(first_path("xtensa-lx106-elf-gcc"), "-dumpfullversion"),
         "gnu_arm": tool(first_path("arm-none-eabi-gcc"), "-dumpfullversion"),
         "nrf5_sdk_17": {"path": find_nrf_sdk(), "version": ""},
@@ -266,13 +294,28 @@ def build_reasons(target: str, context: Context) -> list[str]:
             context,
             esp8266_rtos_sdk="ESP8266 RTOS SDK (ESP8266_RTOS_SDK_PATH or IDF_PATH)",
             xtensa_lx106_gcc="xtensa-lx106-elf-gcc",
-            make="Make",
+            cmake="CMake",
         )
+        if context.tools["esp8266_rtos_sdk"]["path"]:
+            reasons += missing(context, esp8266_python="a Python with the packages of the ESP8266 SDK (ESP8266_PYTHON)")
+        if context.tools["cmake"]["version"].startswith("4."):
+            reasons.append("the ESP8266 SDK needs CMake 3, and the first one on the PATH is CMake 4")
+        if not context.tools["make"]["path"] and not context.tools["ninja"]["path"]:
+            reasons.append("neither Make nor Ninja was found")
     elif target in ESP_TARGETS:
         if not context.tools["esp_idf"]:
             return [*reasons, "ESP-IDF was not found (IDF_PATH or the Espressif Installation Manager)"]
         # Builds use the first one.
         idf = context.tools["esp_idf"][0]
+        wanted = context.tools.get("esp_idf_wanted", "")
+        if wanted and not idf.get("wanted"):
+            versions = ", ".join(sorted(entry["version"] for entry in context.tools["esp_idf"]))
+            return [*reasons, f"ESP-IDF {wanted} (CIOT_IDF_VERSION) is not installed; found {versions}"]
+        if not wanted and not idf.get("supported", True):
+            reasons.append(
+                f"ciot_c does not build with ESP-IDF {idf['version']}; use version {SUPPORTED_IDF_MAJOR}, or select this one "
+                "with CIOT_IDF_VERSION"
+            )
         if not idf["python"] or not Path(idf["python"]).is_file():
             reasons.append(f"the Python environment of ESP-IDF {idf['version']} was not found; run its install or activation script")
         if target not in idf["compilers"]:

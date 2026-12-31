@@ -40,7 +40,7 @@ class ResourceTests(unittest.TestCase):
 
     def context(self, **changes):
         names = (
-            "cmake", "c_compiler", "make", "ninja", "esptool", "esp8266_rtos_sdk", "xtensa_lx106_gcc",
+            "cmake", "c_compiler", "make", "ninja", "esptool", "esp8266_rtos_sdk", "esp8266_python", "xtensa_lx106_gcc",
             "gnu_arm", "nrf5_sdk_17", "nrfjprog", "jlink",
         )
         tools = {name: found() for name in names}
@@ -166,6 +166,31 @@ class ResourceTests(unittest.TestCase):
         idf["python"] = str(self.repo / "missing")
         self.assertIn("Python environment", self.blocked(self.report({}, context)["targets"]["esp32"]["build"]))
 
+    def test_unsupported_esp_idf_is_used_only_when_it_is_wanted(self) -> None:
+        def reasons(wanted, *versions):
+            context = self.context()
+            idf = context.tools["esp_idf"][0]
+            entries = [{**idf, "version": version, "active": active} for version, active in versions]
+            context.tools.update(esp_idf=ciot_lab.order_idf(entries, wanted), esp_idf_wanted=wanted)
+            return context.tools["esp_idf"][0]["version"], ciot_lab.build_reasons("esp32", context)
+
+        self.assertEqual(reasons("", ("6.1.0", False), ("5.5.5", False)), ("5.5.5", []))
+        self.assertEqual(reasons("6.1", ("5.5.5", True), ("6.1.0", False)), ("6.1.0", []))
+        self.assertEqual(reasons("5.4", ("5.5.5", True), ("5.4.5", False)), ("5.4.5", []))
+        version, found = reasons("", ("5.5.5", False), ("6.1.0", True))
+        self.assertEqual(version, "6.1.0")
+        self.assertIn("does not build with ESP-IDF 6.1.0", found[0])
+        self.assertIn("5.4 (CIOT_IDF_VERSION) is not installed; found 5.5.5", reasons("5.4", ("5.5.5", True))[1][0])
+
+    def test_esp8266_needs_its_python_and_cmake_3(self) -> None:
+        context = self.context()
+        self.assertEqual(ciot_lab.build_reasons("esp8266", context), [])
+        context.tools["cmake"] = {"path": "/cmake", "version": "4.4.3"}
+        context.tools["esp8266_python"] = {"path": "", "version": ""}
+        found = " ".join(ciot_lab.build_reasons("esp8266", context))
+        self.assertIn("ESP8266_PYTHON", found)
+        self.assertIn("needs CMake 3", found)
+
     def test_targets_name_what_is_missing(self) -> None:
         context = self.context()
         context.tools["nrf5_sdk_17"] = {"path": "", "version": ""}
@@ -238,6 +263,20 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual([item["version"] for item in found_idf], ["5.4.3", "5.5.4"])
         self.assertEqual([item["selected"] for item in found_idf], [True, False])
 
+    def test_idf_path_alone_uses_the_rest_of_that_installation(self) -> None:
+        old, new = self.install("old", "5.4.3"), self.install("new", "6.1.0")
+        file = self.root / "eim_idf.json"
+        entries = [
+            {"id": name, "path": str(path), "python": f"{name}-python", "activationScript": f"{name}.ps1"}
+            for name, path in (("new", new), ("old", old))
+        ]
+        file.write_text(json.dumps({"idfInstalled": entries, "idfSelectedId": "new"}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"IDF_PATH": str(old)}):
+            os.environ.pop("IDF_PYTHON_ENV_PATH", None)
+            found_idf = ciot_lab.order_idf(ciot_lab.find_idf([file]), "")
+        self.assertEqual([item["version"] for item in found_idf], ["5.4.3", "6.1.0"])
+        self.assertEqual((found_idf[0]["python"], found_idf[0]["activation_script"]), ("old-python", "old.ps1"))
+
     def test_esp8266_sdk_is_not_taken_for_esp_idf(self) -> None:
         sdk = self.install("rtos", "3.4.0")
         (sdk / "components" / "esp8266").mkdir(parents=True)
@@ -265,6 +304,19 @@ class DetectionTests(unittest.TestCase):
             with mock.patch.object(ciot_lab, "command_output", output):
                 self.assertEqual(ciot_lab.find_esptool(entries), [__file__, "-m", "esptool"])
                 self.assertIsNone(ciot_lab.find_esptool(entries[:2]))
+
+    def test_esp8266_python_must_have_the_packages_of_the_sdk(self) -> None:
+        tools = self.root / "tools"
+        tools.mkdir()
+        # The script of the SDK also needs IDF_PATH, although it gets the file as an argument.
+        script = "import os, sys\nassert os.environ['IDF_PATH'] and sys.argv[1:] == ['-r', sys.argv[2]]\n"
+        with mock.patch.dict(os.environ, {"ESP8266_PYTHON": sys.executable}):
+            os.environ.pop("IDF_PATH", None)
+            for text, expected in ((script + "print('ok')\n", [sys.executable]), (script + "sys.exit(1)\n", None)):
+                (tools / "check_python_dependencies.py").write_text(text, encoding="utf-8")
+                with mock.patch.object(local_state, "command_path", return_value=""):
+                    self.assertEqual(ciot_lab.find_esp8266_python(str(self.root)), expected)
+            self.assertIsNone(ciot_lab.find_esp8266_python(""))
 
     def test_java_jlink_is_not_the_segger_tool(self) -> None:
         paths = {"JLink.exe": r"C:\Program Files\Java\bin\jlink.exe"}
