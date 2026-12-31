@@ -25,6 +25,7 @@ from ciot_client import load_protocol, redact  # noqa: E402
 from ciot_control import BLINK_MS, HOST_URL, control  # noqa: E402
 from ciot_flash import ESP_TARGETS, FLASH_BAUD, known_good_manifest, operate  # noqa: E402
 from ciot_issue import Github, IssueError, Reporter, load_plan, make_plan, make_report, parse_reference, plan_path  # noqa: E402
+from ciot_protos import CompareError, compare  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
 from ciot_scenario import (  # noqa: E402
     SCENARIOS,
@@ -718,15 +719,30 @@ def issue(args: argparse.Namespace) -> int:
             commit = command_output(["git", "-C", str(source), "rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}"])
             if not re.fullmatch(r"[0-9a-f]{40}", commit):
                 raise ValueError(f"{args.commit} is not a commit of {source}")
-            print(json.dumps(make_plan(github, repository, number, commit), indent=2))
+            kb_commit = command_output(["git", "-C", str(KB_ROOT), "rev-parse", "HEAD"])
+            print(json.dumps(make_plan(github, repository, number, commit, kb_commit), indent=2))
             return 0
         protocol = load_protocol(str(source / "scripts"))
         scenarios = {path.stem: load(path, protocol) for path in SCENARIOS.glob("*.json")}
         plan = load_plan(plan_path(repository, number), args.issue, scenarios)
-        reporter = Reporter(github, plan, scenarios, lab.state_path().parent / "runs", local_secrets(source))
+        protos = find_repo("ciot_protos")["path"]
+        reporter = Reporter(
+            github, plan, scenarios, lab.state_path().parent / "runs", local_secrets(source),
+            (lambda commit, branch: compare_protos(source, commit, Path(protos), branch)) if protos else None,
+        )
         return report_result(make_report(reporter, args.publish))
     except IssueError as error:
         return report_result({"result": "blocked", "reasons": [str(error)]})
+
+
+def compare_protos(source: Path, commit: str, protos: Path, branch: str) -> list[str]:
+    """Use the published branch: the checkout can be on another one, or have local changes."""
+    git = ["git", "-C", str(protos)]
+    subprocess.run([*git, "fetch", "--quiet", "origin"], stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=60)
+    found = command_output([*git, "rev-parse", "--verify", "--quiet", "--end-of-options", f"origin/{branch}^{{commit}}"])
+    if not found:
+        raise CompareError(f"ciot_protos has no branch {branch}")
+    return compare(source, commit, protos, found.splitlines()[-1])
 
 
 def scenario_input(value: str) -> tuple[str, str]:
