@@ -111,6 +111,12 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(change):
                 self.assert_invalid(scenario({**burst, **change}), "whole number")
         self.assert_invalid(scenario({**CONFIGURE, "blink_ms": 500.5}), "whole number")
+        broker = {"do": "fixture_start", "id": "broker", "kind": "mqtt"}
+        flood = {"do": "flood", "iface": "SYS", "data": "info", "count": 5, "via": {"fixture": "broker", "pub": "a", "sub": "b"}}
+        self.check(scenario(broker, flood, burst))
+        self.assert_invalid(scenario(broker, {**flood, "count": 0}, burst), "whole number")
+        # It does not wait for the answers, so it proves nothing.
+        self.assert_invalid(scenario(broker, flood), "no step proves anything")
 
     def test_references_are_checked_for_each_kind_of_target(self) -> None:
         both = ["esp32", "windows"]

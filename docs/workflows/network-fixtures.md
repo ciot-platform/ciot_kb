@@ -41,6 +41,7 @@ The broker supports MQTT 3.1.1 with QoS 0 and 1, retained messages, wildcards, l
 |---|---|
 | `mute` | Stays connected but sends nothing: no answers, no messages, and no CONNACK to new clients |
 | `hold` | Does not close the connection of a client that said goodbye, until the fault ends or the broker pauses |
+| `stall=<client id>` | Stops reading from this client. After a few kilobytes its writes block. |
 
 The `disconnect` event tells in `closed_by` whether the `client` or the `broker` closed the connection first.
 

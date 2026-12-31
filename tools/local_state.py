@@ -34,7 +34,8 @@ USB_IDENTITIES = {
 }
 
 STATE_VERSION = 3
-LOCK_TIMEOUT_SECONDS = 15.0
+# Another process can list the serial ports several times in a row while it holds the lock, which is slow on Windows.
+LOCK_TIMEOUT_SECONDS = 60.0
 MAX_LEASE_SECONDS = 86400
 # Reads and replacements of the state file by several processes can collide for a moment on Windows.
 SHARED_ATTEMPTS, SHARED_PAUSE_SECONDS = 20, 0.05

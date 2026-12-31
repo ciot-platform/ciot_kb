@@ -782,6 +782,8 @@ def fault(value: str) -> tuple[str, Any]:
     }
     if name in ("drop", "truncate", "mute", "hold") and not setting:
         return name, True
+    if name == "stall" and setting:
+        return name, setting
     if name not in limits:
         raise argparse.ArgumentTypeError(f"unknown fault: {value}")
     kind, low, high = limits[name]
