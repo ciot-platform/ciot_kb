@@ -10,6 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools" / "local_state.py"
+sys.path.insert(0, str(ROOT / "tools"))
+
+import local_state  # noqa: E402
 
 
 class LocalStateTests(unittest.TestCase):
@@ -23,6 +26,21 @@ class LocalStateTests(unittest.TestCase):
             text=True,
             check=False,
         )
+
+    def test_reading_survives_a_replacement_by_another_process(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state = local_state.load_state(path)
+            state["devices"]["board"] = {"target": "esp32"}
+            local_state.save_state(path, state)
+            text = path.read_text(encoding="utf-8")
+            with mock.patch.object(local_state, "SHARED_PAUSE_SECONDS", 0):
+                with mock.patch.object(Path, "read_text", side_effect=[PermissionError(13, "in use"), text]) as read:
+                    self.assertEqual(local_state.load_state(path), state)
+                self.assertEqual(read.call_count, 2)
+                with mock.patch.object(Path, "read_text", side_effect=PermissionError(13, "no access")):
+                    with self.assertRaises(PermissionError):
+                        local_state.load_state(path)
 
     def test_missing_profile_does_not_prompt_or_fall_back(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

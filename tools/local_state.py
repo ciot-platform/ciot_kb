@@ -36,6 +36,8 @@ USB_IDENTITIES = {
 STATE_VERSION = 3
 LOCK_TIMEOUT_SECONDS = 15.0
 MAX_LEASE_SECONDS = 86400
+# Reads and replacements of the state file by several processes can collide for a moment on Windows.
+SHARED_ATTEMPTS, SHARED_PAUSE_SECONDS = 20, 0.05
 
 HOST_TARGETS = {"windows", "linux", "wsl"}
 ALLOWED_TARGETS = HOST_TARGETS | {"esp32", "esp32s3", "esp8266", "nrf52-pca10040", "nrf51", "nrf"}
@@ -69,10 +71,10 @@ def state_path() -> Path:
 
 
 def load_state(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    try:
+        state = json.loads(read_shared(path))
+    except FileNotFoundError:
         return {"version": STATE_VERSION, "profiles": {}, "devices": {}, "endpoints": {}, "leases": {}}
-    with path.open("r", encoding="utf-8") as stream:
-        state = json.load(stream)
     if not isinstance(state, dict) or state.get("version") not in {1, 2, STATE_VERSION}:
         raise ValueError(f"Unsupported state schema in {path}")
     if state["version"] == 1:
@@ -202,15 +204,27 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 
 def replace_file(temporary: Path, path: Path) -> None:
     """Replace atomically, retrying while a Windows reader briefly holds the file open."""
-    for attempt in range(20):
+    for attempt in range(SHARED_ATTEMPTS):
         try:
             os.replace(temporary, path)
             return
         except PermissionError:
-            if attempt == 19:
+            if attempt == SHARED_ATTEMPTS - 1:
                 temporary.unlink(missing_ok=True)
                 raise
-            time.sleep(0.05)
+            time.sleep(SHARED_PAUSE_SECONDS)
+
+
+def read_shared(path: Path) -> str:
+    """Read a file, retrying while Windows refuses it because another process is replacing it."""
+    for attempt in range(SHARED_ATTEMPTS):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if attempt == SHARED_ATTEMPTS - 1:
+                raise
+            time.sleep(SHARED_PAUSE_SECONDS)
+    raise AssertionError("unreachable")
 
 
 def extract_usb_id(instance_id: str) -> tuple[str, str] | tuple[None, None]:
