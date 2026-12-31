@@ -96,6 +96,14 @@ class Recorder:
     def booted_after(self, line: int) -> bool:
         return any(start["line"] > line for start in self.starts)
 
+    def forget_faults(self) -> int:
+        """Drop the faults and starts seen so far, because other firmware caused them. Return how many faults there were."""
+        found = len(self.faults) + (self.boots - self.requested_boots >= BOOT_LOOP)
+        self.faults.clear()
+        self.starts.clear()
+        self.boots = self.requested_boots = 0
+        return found
+
     def close(self) -> None:
         if self._partial and not self._long:
             # It can end inside a secret that is only recognized as a whole.

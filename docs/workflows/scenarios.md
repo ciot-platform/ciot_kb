@@ -82,6 +82,7 @@ Every step has `do`, and can have `note`, `on` (`board` or `host`) to limit it t
 | `check_build` | `within` | Requires that the last build is running, for example after an update |
 | `read` | `iface`, `data`, `expect` or `expect_error`, `within`, `via` | Reads `config`, `status`, or `info` |
 | `send` | `iface`, `data`, `expect` or `expect_error`, `seconds`, `via` | Sends a configuration or request |
+| `flood` | `iface`, `data`, `count`, `via` | Sends reads over MQTT without waiting for the answers. It proves nothing by itself. |
 | `burst` | `iface`, `data`, `count`, `min_ok`, `min_busy`, `over`, `port` | Sends the same read on many HTTP connections at once. `over` (`WIFI` or `ETH`) uses the address that the board reports. |
 | `expect_log` | `pattern`, `within` | Requires a log line since the start of the previous step |
 | `gpio_configure`, `gpio_set` | `pins`, `blink_ms` | Same as the [`gpio` command](hardware-control.md) |
@@ -103,20 +104,21 @@ Placeholders: `${host}`, `${run}` (a random text for unique names), `${pin1}`, `
 
 | Suite | Scenario | Targets | Last result |
 |---|---|---|---|
-| `core` | `core-read` | all with a testbench | Windows, WSL, ESP32, ESP32-S3: `pass` |
+| `core` | `core-read` | all with a testbench | Windows, WSL, ESP32, ESP32-S3, ESP8266: `pass` |
 | `core` | `core-busy-host` | Windows, Linux, WSL | Windows: `fail` in every run, WSL: in 4 of 5, [ciot_c#153](https://github.com/ciot-platform/ciot_c/issues/153). In the other WSL run the requests did not collide (`blocked`). |
-| `core` | `core-busy-wifi` | ESP32, ESP32-S3 | ESP32: `pass` |
-| `sys` | `sys-restart` | ESP32, ESP32-S3, nRF52 | ESP32, ESP32-S3: `pass` |
-| `uart` | `uart-link` | ESP32, ESP32-S3, nRF52 | ESP32: `pass` |
-| `gpio` | `gpio-output` | see `scenario list` | Windows, WSL: `pass`, `simulated`. ESP32, ESP32-S3: `pass`, `api_reported` |
+| `core` | `core-busy-wifi` | ESP32, ESP32-S3, ESP8266 | ESP32, ESP8266: `pass` |
+| `sys` | `sys-restart` | ESP32, ESP32-S3, ESP8266, nRF52 | ESP32, ESP32-S3, ESP8266: `pass` |
+| `uart` | `uart-link` | ESP32, ESP32-S3, ESP8266, nRF52 | ESP32, ESP8266: `pass` |
+| `gpio` | `gpio-output` | see `scenario list` | Windows, WSL: `pass`, `simulated`. ESP32, ESP32-S3: `pass`, `api_reported`. ESP8266: not run, the bench board has no safe pins |
 | `http` | `http-client` | see `scenario list` | Windows, WSL, ESP32, ESP32-S3: `pass`, `observed` |
-| `mqtt` | `mqtt-publish` | see `scenario list` | Windows, WSL, ESP32, ESP32-S3: `pass`, `observed` |
-| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows, WSL: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166). ESP32, ESP32-S3: `pass`, in 20 of 20 runs each |
-| `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows, WSL: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155). ESP32, ESP32-S3: `pass` |
-| `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run |
+| `mqtt` | `mqtt-publish` | see `scenario list` | Windows, WSL, ESP32, ESP32-S3, ESP8266: `pass`, `observed` |
+| `mqtt` | `mqtt-reconfigure` | see `scenario list` | Windows, WSL: `fail`, [ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166). ESP32, ESP32-S3: `pass`, in 20 of 20 runs each. ESP8266: `pass` |
+| `mqtt` | `mqtt-reconnect` | see `scenario list` | Windows, WSL: `fail`, [ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155). ESP32, ESP32-S3, ESP8266: `pass` |
+| `mqtt` | `mqtt-publish-timeout` | ESP32, ESP32-S3, ESP8266 | ESP32, ESP32-S3, ESP8266: `pass`, `observed` |
+| `ethernet` | `ethernet-static` | ESP32 with the default Ethernet pins | not run: the bench has no board with Ethernet that can be written |
 | `ota` | `ota-esp32` | ESP32, ESP32-S3 | ESP32: `pass` |
 
-The board results are from commit `16770fd` (0.30.0.5) of `ciot_c`, and the Windows and WSL results from `d6517bf`, the commit before it, which differs only in the ESP HTTP servers. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and the ESP32-S3 results are from a board with only the native USB port connected, over HTTP. On that board, `uart-link`, `core-busy-wifi`, and `ota-esp32` cannot run, because they need UART 0. No instrument measured the pins. WSL is the only Linux host used so far.
+The board results are from commit `16770fd` (0.30.0.5) of `ciot_c`, and the Windows and WSL results from `d6517bf`, the commit before it, which differs only in the ESP HTTP servers. The ESP8266 and `mqtt-publish-timeout` results are from the branch commit `867a5f4` (0.30.0.7), with the ESP8266 results from a D1 mini over UART. Bundles stay on the computer that ran them, so repeat the scenario to get the evidence. The ESP32 results are from a development kit over UART, and the ESP32-S3 results are from a board with only the native USB port connected, over HTTP. On that board, `uart-link`, `core-busy-wifi`, and `ota-esp32` cannot run, because they need UART 0. No instrument measured the pins. WSL is the only Linux host used so far.
 
 The network of the bench matters. On a Wi-Fi network known to be unstable, `mqtt-reconfigure` failed in 2 of 19 runs on the ESP32: once the broker never saw the connection, and once the answer reached it 18 ms after the 5 s limit. A `core-read` on the ESP32-S3 also got no answer once there. On another network, with commit `2819f6e` (the same code), both boards passed `mqtt-reconfigure` in 20 of 20 runs, and `core-read` passed in 10 of 10 on the ESP32-S3. This points to the network, but does not prove it.
 
@@ -126,4 +128,4 @@ Update a row, and the [capability matrix](../capabilities.md) when it is affecte
 
 - Only the testbench firmware of `ciot_c` can be deployed. A commit that does not contain it cannot be validated by a scenario.
 - There is no nRF52 DFU scenario: nothing here delivers the update package. Use the [DFU workflow](nrf52-dfu.md).
-- ESP8266 has no testbench, so every scenario is `not_applicable` or `blocked` there.
+- On ESP8266, `ciot_c` has no HTTP client, so `http-client` and `ota-esp32` do not cover it.

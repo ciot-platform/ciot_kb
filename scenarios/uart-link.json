@@ -3,7 +3,7 @@
   "name": "uart-link",
   "suite": "uart",
   "covers": "The UART link to a board carries CIOT frames in both directions without line errors, and reports its own state.",
-  "targets": ["esp32", "esp32s3", "nrf52-pca10040"],
+  "targets": ["esp32", "esp32s3", "esp8266", "nrf52-pca10040"],
   "transport": "uart",
   "timeout_seconds": 1800,
   "steps": [

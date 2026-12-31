@@ -9,7 +9,7 @@ Status is target-specific and must be updated when source support or bench valid
 | Embedded build | n/a | n/a | `supported` | `supported` | `supported` |
 | Program/flash | n/a | n/a | `supported` | `supported` | `supported` |
 | Runtime monitor | `partial` | `partial` | `supported` | `supported` | `partial` |
-| UART interaction | `partial` | `not_supported` | `supported` | `not_supported` | `partial` |
+| UART interaction | `partial` | `not_supported` | `supported` | `partial` | `partial` |
 | GPIO control | `partial` | `partial` | `partial` | `partial` | `not_supported` |
 | HTTP interaction | `supported` | `supported` | `supported` | `supported` | `not_supported` |
 | MQTT interaction | `partial` | `partial` | `partial` | `partial` | `not_supported` |
@@ -18,8 +18,8 @@ Status is target-specific and must be updated when source support or bench valid
 
 ## Notes on `partial` and `not_supported`
 
-- UART: the [Linux](https://github.com/ciot-platform/ciot_c/blob/develop/src/linux/ciot_uart.c) and [ESP8266](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp8266/ciot_uart.c) drivers are stubs. The nRF52 example selects a UART number that the [nRF52 driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_uart.c) rejects.
-- GPIO: Windows and Linux keep pin states in memory only, and so does the [nRF52 driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_gpio.c), although real pins exist there. No platform can stop the interface. The ESP drivers have not been validated on a board.
+- UART: the [Linux driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/linux/ciot_uart.c) is a stub. The [ESP8266 driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp8266/ciot_uart.c) was run only on UART 0 with its default pins, and without RS-485, which it does not support. The nRF52 example selects a UART number that the [nRF52 driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_uart.c) rejects.
+- GPIO: Windows and Linux keep pin states in memory only, and so does the [nRF52 driver](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_gpio.c), although real pins exist there. No platform can stop the interface. The ESP32 and ESP32-S3 drivers passed `gpio-output`, and the ESP8266 driver has not been run on a board.
 - MQTT: CIOT requests over MQTT work, but the publish request of the API is rejected on every target by [`ciot_mqtt_client_base.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/common/ciot_mqtt_client_base.c) ([ciot_c#154](https://github.com/ciot-platform/ciot_c/issues/154)). On Windows and Linux, the client does not connect again by itself ([ciot_c#155](https://github.com/ciot-platform/ciot_c/issues/155)), and it can be reported as disconnected after it was moved to another broker ([ciot_c#166](https://github.com/ciot-platform/ciot_c/issues/166)).
 - ESP8266 OTA: an update can start, but stop and rollback are [not implemented](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp8266/ciot_ota.c).
 - DFU: no end-to-end update has been validated.

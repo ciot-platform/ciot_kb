@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "mqtt-publish-timeout",
+  "suite": "mqtt",
+  "covers": "A publish that the broker does not take ends by itself: the client leaves the connection, the device still answers, and the client connects and publishes again when the broker works.",
+  "targets": ["esp32", "esp32s3", "esp8266"],
+  "timeout_seconds": 1800,
+  "steps": [
+    {"do": "build"},
+    {"do": "deploy"},
+    {"do": "send", "transport": "uart", "iface": "WIFI", "data": {"config": {"ssid": "${wifi.ssid}", "password": "${wifi.password}", "type": "WIFI_TYPE_STA", "tcp": {"dhcp": "TCP_DHCP_CFG_CLIENT"}}}, "seconds": 15},
+    {"do": "read", "iface": "WIFI", "data": "status", "within": 30, "expect": {"status.tcp.state": "TCP_STATE_CONNECTED"}},
+    {"do": "fixture_start", "id": "broker", "kind": "mqtt"},
+    {"do": "send", "iface": "MQTT_CLIENT", "data": {"config": {"client_id": "tb-${run}", "url": "${broker.url}", "topics": {"pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}}}},
+    {"do": "read", "iface": "MQTT_CLIENT", "data": "status", "within": 15, "expect": {"status.state": "MQTT_CLIENT_STATE_CONNECTED"}},
+    {"do": "read", "iface": "SYS", "data": "info", "via": {"fixture": "broker", "pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}, "expect": {"info.hw_name": {"match": "^tb-"}}},
+    {"do": "fixture_set", "id": "broker", "faults": {"stall": "tb-${run}"}},
+    {"do": "flood", "iface": "SYS", "data": "info", "count": 300, "via": {"fixture": "broker", "pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}, "note": "The answers fill the network buffers, and the next publish blocks."},
+    {"do": "fixture_events", "id": "broker", "event": "connect", "where": {"client_id": "tb-${run}"}, "min": 2, "within": 60, "note": "Only a client that gave up the blocked connection connects again. The status can miss that moment."},
+    {"do": "read", "iface": "SYS", "data": "info", "within": 30, "expect": {"info.hw_name": {"match": "^tb-"}}},
+    {"do": "fixture_set", "id": "broker", "faults": {}},
+    {"do": "read", "iface": "MQTT_CLIENT", "data": "status", "within": 60, "expect": {"status.state": "MQTT_CLIENT_STATE_CONNECTED"}},
+    {"do": "read", "iface": "SYS", "data": "info", "within": 15, "via": {"fixture": "broker", "pub": "ciot/${run}/pub", "sub": "ciot/${run}/sub"}, "expect": {"info.hw_name": {"match": "^tb-"}}}
+  ]
+}

@@ -17,6 +17,7 @@ python tools/ciot_lab.py recover --device <id> --owner <owner>
 | `--profile` | Saved serial profile, `runtime` by default |
 | `--manifest` | Manifest written by the [build command](firmware-build.md). The default is the last build of the example for the target. |
 | `--save-known-good` | Keep the image for `recover`, after the board proved that it works |
+| `--transport` | How `recover` and `--save-known-good` check the firmware: `uart`, the default, or `http` through the saved endpoint of the device |
 | `--baud` | Programming speed of ESP boards, 460800 by default |
 
 ESP boards are programmed with esptool over the saved port, and nRF52 with `nrfjprog` through the J-Link that owns the saved port.
@@ -47,7 +48,8 @@ A `pass` of `flash` does not mean that the firmware runs. Use `monitor` or a CIO
 `recover` erases the whole flash, writes the known-good image, and waits for the board to work again. Saved configuration is lost.
 
 - The board must have a recovery method: `esptool-uart` for ESP, `jlink` for nRF52. It is set with `set-device --recovery`.
-- The board works when its Core answers info requests over the saved UART for five seconds without a crash. `--save-known-good` uses the same test, so use the testbench image, which always answers there.
+- The board works when its Core answers info requests for five seconds without a crash. `--save-known-good` uses the same test, so use the testbench image, which always answers on UART 0.
+- A board without UART 0 needs `--transport http` and the [network build](scenarios.md#board-without-uart-0) of the testbench. The answer must come from the board that was written. That image contains the network password, and the copy stays in the local state folder.
 - If recovery fails or is interrupted after the erase began, the device is marked `needs_human` and every later operation is refused, including reads. After checking the board, the user runs `python tools/local_state.py clear-needs-human --id <id> --confirm`. An AI session must not run it on its own initiative.
 
 ## What cannot be done
@@ -63,5 +65,4 @@ These checks do not read the source: firmware can still contain code that writes
 
 ## Limitations
 
-- ESP8266 images cannot be written yet, because their manifest has no flash offsets.
-- These commands were tested with simulated programmers only. Confirm them on each board before relying on them.
+- On an ESP32, an ESP32-S3, and an ESP8266, a known-good image was saved, firmware that hangs on purpose was written, and `recover` brought the board back. `nrfjprog` was tested only with a simulated programmer.

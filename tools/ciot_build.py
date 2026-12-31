@@ -310,29 +310,33 @@ class Builder:
         text = (self.output / "sdkconfig").read_text(encoding="utf-8")
         self.configuration["irreversible"] = sorted(set(IRREVERSIBLE_CONFIG.findall(text)))
 
-    def esp_idf(self) -> list[dict[str, Any]]:
-        idf = self.tools["esp_idf"][0]
-        self.toolchain = {"esp_idf": {"path": idf["path"], "version": idf["version"]}}
-        self.load_idf(idf)
+    def idf_project(self, python: str, sdk: Path) -> list[dict[str, Any]]:
+        """Build with the idf.py of ESP-IDF or of the ESP8266 SDK, which describe the image in the same way."""
         lines = self.original_sdkconfig().read_text(encoding="utf-8").splitlines()
         same_chip = f'CONFIG_IDF_TARGET="{self.target}"' in lines
         self.configuration["derived_for_target"] = not same_chip and any(CHIP_CONFIG.match(line) for line in lines)
         copy = self.copy_sdkconfig(same_chip)
+        # The ESP8266 SDK takes a backslash in a path for an escape character.
         options = [
-            f"-DSDKCONFIG={self.output / 'sdkconfig'}", f"-DIDF_TARGET={self.target}", f"-DCIOT_BUILD_ID={self.build_id}"
+            f"-DSDKCONFIG={(self.output / 'sdkconfig').as_posix()}", f"-DIDF_TARGET={self.target}",
+            f"-DCIOT_BUILD_ID={self.build_id}",
         ]
         if not same_chip:
-            options.append(f"-DSDKCONFIG_DEFAULTS={copy}")
+            options.append(f"-DSDKCONFIG_DEFAULTS={copy.as_posix()}")
+            if self.target == "esp8266":
+                # This SDK refuses the path of a configuration that does not exist yet.
+                (self.output / "sdkconfig").touch()
         self.run("build", [
-            idf["python"] or sys.executable, str(Path(idf["path"]) / "tools" / "idf.py"),
-            "-C", str(self.project), "-B", str(self.build), *options, "build",
+            python, str(sdk / "tools" / "idf.py"),
+            "-C", self.project.as_posix(), "-B", self.build.as_posix(), *options, "build",
         ])
         try:
             flasher = json.loads((self.build / "flasher_args.json").read_text(encoding="utf-8"))
             description = json.loads((self.build / "project_description.json").read_text(encoding="utf-8"))
         except OSError as error:
             raise BuildFailed("the build reported success but did not describe an image") from error
-        chip = flasher["extra_esptool_args"]["chip"]
+        # The ESP8266 SDK supports one chip and does not name it.
+        chip = flasher["extra_esptool_args"].get("chip", "esp8266")
         if chip != self.target:
             raise BuildFailed(f"the build produced an image for {chip}")
         self.configuration["flash_settings"] = flasher["flash_settings"]
@@ -343,38 +347,58 @@ class Builder:
             artifact(self.build / description["app_elf"], "elf"),
         ]
 
+    def esp_idf(self) -> list[dict[str, Any]]:
+        idf = self.tools["esp_idf"][0]
+        self.toolchain = {"esp_idf": {"path": idf["path"], "version": idf["version"]}}
+        self.load_idf(idf)
+        return self.idf_project(idf["python"] or sys.executable, Path(idf["path"]))
+
     def esp8266(self) -> list[dict[str, Any]]:
-        sdk = self.tools["esp8266_rtos_sdk"]["path"]
-        self.toolchain = {"esp8266_rtos_sdk": self.tools["esp8266_rtos_sdk"], "gcc": self.tools["xtensa_lx106_gcc"]}
-        self.environment.update(IDF_PATH=sdk, CIOT_PATH=self.source.parent.as_posix())
-        config = self.copy_sdkconfig(True)
-        self.run("build", [
-            self.tools["make"]["path"], f"-j{os.cpu_count() or 1}", f"BUILD_DIR_BASE={self.build.as_posix()}",
-            f"SDKCONFIG={config.as_posix()}", "all",
-        ], cwd=self.project)
-        self.note_irreversible_options()
-        images = [*sorted(self.build.glob("*.bin")), self.build / "bootloader" / "bootloader.bin"]
-        elves = sorted(self.build.glob("*.elf"))
-        if len(images) < 2 or not elves:
-            raise BuildFailed("the build reported success but did not produce an application image")
-        return [*(artifact(path, "flash") for path in images), *(artifact(path, "elf") for path in elves)]
+        """Use CMake: the makefiles of this SDK need MSYS2 on Windows, and do not tell the flash offsets."""
+        tools = self.tools
+        self.toolchain = {"esp8266_rtos_sdk": tools["esp8266_rtos_sdk"], "gcc": tools["xtensa_lx106_gcc"], "cmake": tools["cmake"]}
+        self.environment.pop("MSYSTEM", None)
+        # The SDK looks for every tool on the PATH, also for the Python that runs its scripts.
+        names = ("esp8266_python", "xtensa_lx106_gcc", "cmake", "ninja", "make")
+        folders = [str(Path(tools[name]["path"]).parent) for name in names if tools[name]["path"]]
+        self.environment.update(
+            IDF_PATH=tools["esp8266_rtos_sdk"]["path"], PATH=os.pathsep.join([*folders, self.environment.get("PATH", "")])
+        )
+        return self.idf_project(tools["esp8266_python"]["path"], Path(tools["esp8266_rtos_sdk"]["path"]))
 
     def nrf(self) -> list[dict[str, Any]]:
         sdk = Path(self.tools["nrf5_sdk_17"]["path"])
         gcc = self.tools["gnu_arm"]
         self.toolchain = {"gnu_arm": gcc, "nrf5_sdk_17": self.tools["nrf5_sdk_17"]}
-        # Run in the folder instead of using make -C, whose messages end up in the SDK's object list.
+        folder = self.project / "pca10040" / "armgcc"
+        # The SDK makes variables and rules out of the output path, and a drive letter breaks them. So the build runs in
+        # the output folder with a relative path, and the folders that the makefile names relative to itself are given.
+        # Also not make -C, whose messages end up in the SDK's object list.
+        folders = makefile_folders(folder / "Makefile")
+        (self.output / "Makefile").write_text(f"include {(folder / 'Makefile').as_posix()}\n", encoding="utf-8")
         self.run("build", [
             self.tools["make"]["path"], f"-j{os.cpu_count() or 1}", f"CIOT_PATH={self.source.parent.as_posix()}",
             f"NRF_PATH={sdk.parent.as_posix()}", f"GNU_INSTALL_ROOT={Path(gcc['path']).parent.as_posix()}/",
-            f"GNU_VERSION={gcc['version']}", "GNU_PREFIX=arm-none-eabi", f"OUTPUT_DIRECTORY={self.build.as_posix()}",
-            f"CIOT_BUILD_ID={self.build_id}",
-        ], cwd=self.project / "pca10040" / "armgcc")
+            f"GNU_VERSION={gcc['version']}", "GNU_PREFIX=arm-none-eabi", f"OUTPUT_DIRECTORY={self.build.name}",
+            f"CIOT_BUILD_ID={self.build_id}", *(f"{name}={path.as_posix()}" for name, path in folders.items()),
+        ], cwd=self.output)
         return [
             artifact(sdk / SOFTDEVICE, "softdevice"),
             artifact(self.build / "pca10040.hex", "flash"),
             artifact(self.build / "pca10040.out", "elf"),
         ]
+
+
+def makefile_folders(makefile: Path) -> dict[str, Path]:
+    """Return the folders that an nRF makefile of ciot_c names relative to itself."""
+    text = makefile.read_text(encoding="utf-8")
+    values: dict[str, str] = {}
+    for name in ("EXAMPLE_DIR", "APP_DIR"):
+        match = re.search(rf"^{name}\s*[:?]?=\s*(\S+)", text, re.MULTILINE)
+        if not match:
+            raise BuildBlocked(f"{makefile} does not define {name}; the build needs a newer ciot_c")
+        values[name] = match.group(1).replace("$(EXAMPLE_DIR)", values.get("EXAMPLE_DIR", ""))
+    return {name: (makefile.parent / value).resolve() for name, value in values.items()}
 
 
 def is_program(path: Path) -> bool:
@@ -403,8 +427,7 @@ def build(
             shutil.rmtree(output)
         output.mkdir(parents=True)
         # The random part tells apart builds of one commit, which can differ in configuration or local changes.
-        # The ESP8266 makefile does not pass an ID to the firmware.
-        build_id = "" if target == "esp8266" else f"{before['commit'][:8]}-{secrets.token_hex(4)}"
+        build_id = f"{before['commit'][:8]}-{secrets.token_hex(4)}"
         builder = Builder(target, source, project_path, config_path, output, tools, build_id, seconds)
         configurations = [config_path or project_path / "sdkconfig"]
         started = time.time()

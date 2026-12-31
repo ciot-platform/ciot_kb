@@ -17,19 +17,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import local_state as lab  # noqa: E402
 from ciot_build import sha256  # noqa: E402
-from ciot_client import CiotClient, ClientError, Redactor, TransportError, UartTransport  # noqa: E402
+from ciot_client import CiotClient, ClientError, HttpTransport, Redactor, Transport, TransportError, UartTransport  # noqa: E402
 from ciot_run import BOOT_LOOP, Run, refused  # noqa: E402
 
 ESP_TARGETS = {"esp32", "esp32s3", "esp8266"}
 RECOVERY = {"esptool-uart": ESP_TARGETS, "jlink": {"nrf52-pca10040"}}
 FLASH_BAUD = 460800
 IDENTIFY_SECONDS, ERASE_SECONDS, WRITE_SECONDS, HEALTH_SECONDS = 60, 300, 600, 20
+# Over HTTP, the board has to join its network first.
+NETWORK_HEALTH_SECONDS = 60
 STABLE_SECONDS = 5
 # nrfjprog writes one image per call: the SoftDevice and the application. esptool writes all of them at once.
 MAX_NRF_IMAGES = 2
 # The lease must not end while a board is being written. This covers the slowest recovery: three identification
 # steps and a reset, the erase, the writes, the health check, and time to open and close the port.
-OPERATION_SECONDS = 4 * IDENTIFY_SECONDS + ERASE_SECONDS + MAX_NRF_IMAGES * WRITE_SECONDS + HEALTH_SECONDS + 120
+OPERATION_SECONDS = 4 * IDENTIFY_SECONDS + ERASE_SECONDS + MAX_NRF_IMAGES * WRITE_SECONDS + NETWORK_HEALTH_SECONDS + 120
 # nRF52 UICR word that enables readback protection.
 APPROTECT = range(0x10001208, 0x1000120C)
 # nRF52 FICR words with the unique number of the chip.
@@ -282,11 +284,34 @@ def recorded(run: Run) -> Execute:
     return execute
 
 
-def wait_for_core(serial: dict[str, Any], protocol: Any, run: Run) -> None:
+def http_transport(device_id: str, device: dict[str, Any], profile: str | None) -> HttpTransport:
+    """Return the transport to the only HTTP endpoint of the device, or to the one with this name."""
+    found = [
+        item
+        for name, item in device.get("endpoints", {}).items()
+        if item["protocol"] == "http" and profile in (None, name)
+    ]
+    if len(found) != 1:
+        raise Refused(f"device {device_id} has {len(found)} matching http endpoints; save one, or select it with --profile")
+    route = found[0].get("path", "")
+    return HttpTransport(f"http://{found[0]['host']}:{found[0].get('port') or 80}/{route.lstrip('/')}")
+
+
+def check_address(client: CiotClient, core: Any, hardware_id: str) -> None:
+    """Require the board that was written: a network address can move to another one."""
+    types, data = client.protocol.IfaceType, client.protocol.DataType
+    position = list(core.data.ciot.info.ifaces).index(types.IFACE_TYPE_SYS)
+    number = client.get_data(position, types.IFACE_TYPE_SYS, data.DATA_TYPE_INFO).message.data.sys.info.device_id
+    if f"mac-{number.hex(':')}" != hardware_id:
+        raise Failed("another board answers at the saved address")
+
+
+def wait_for_core(transport: Transport, protocol: Any, run: Run, hardware_id: str = "") -> None:
     """Require two Core info answers some seconds apart, without a crash in between."""
-    client = CiotClient(UartTransport(serial["port"], serial["baud"]), protocol, 2.0)
+    client = CiotClient(transport, protocol, 2.0)
     client.redactor = run.redactor
-    deadline = time.monotonic() + HEALTH_SECONDS
+    seconds = NETWORK_HEALTH_SECONDS if transport.kind == "http" else HEALTH_SECONDS
+    deadline = time.monotonic() + seconds
     first: float | None = None
     problem = ""
 
@@ -320,6 +345,8 @@ def wait_for_core(serial: dict[str, Any], protocol: Any, run: Run) -> None:
                         first = time.monotonic()
                         run.add_message(response.message)
                     elif time.monotonic() - first >= STABLE_SECONDS:
+                        if transport.kind == "http":
+                            check_address(client, response.message, hardware_id)
                         return
                     time.sleep(0.5)
         except TransportError as error:
@@ -327,7 +354,7 @@ def wait_for_core(serial: dict[str, Any], protocol: Any, run: Run) -> None:
             collect(error.logs)
             first, problem = None, str(error)
             time.sleep(0.5)
-    raise Failed(f"the firmware did not answer Core info requests within {HEALTH_SECONDS} s: {problem or 'no second answer'}")
+    raise Failed(f"the firmware did not answer Core info requests within {seconds} s: {problem or 'no second answer'}")
 
 
 def operate(
@@ -341,6 +368,7 @@ def operate(
     manifest_path: Path | None = None,
     keep: bool = False,
     baud: int = FLASH_BAUD,
+    kind: str = "uart",
 ) -> dict[str, Any]:
     """Run flash, reset, erase, or recover on one board and return the evidence summary."""
     lab.validate_name(device_id, "device id")
@@ -362,12 +390,15 @@ def operate(
                 if device["target"] not in RECOVERY.get(device.get("recovery", ""), ()):
                     raise Refused(f"no automatic recovery method is recorded for device {device_id}")
                 manifest_path = known_good_manifest(device_id)
+            health: Transport = UartTransport(serial["port"], serial["baud"])
+            if kind == "http" and (keep or operation == "recover"):
+                health = http_transport(device_id, device, None)
             if operation in ("flash", "recover"):
                 assert manifest_path is not None
                 manifest = stage_image(manifest_path, device["target"], folder)
         except Refused as error:
             return refused(operation, device_id, str(error), known)
-        return perform(operation, device_id, device, serial, command, known, protocol, folder, manifest, keep, baud)
+        return perform(operation, device_id, device, serial, command, known, protocol, folder, manifest, keep, baud, health)
 
 
 def perform(
@@ -382,6 +413,7 @@ def perform(
     manifest: dict[str, Any] | None,
     keep: bool,
     baud: int,
+    health: Transport,
 ) -> dict[str, Any]:
     redactor = Redactor()
     for value in known:
@@ -418,7 +450,7 @@ def perform(
         if manifest:
             programmer.write(folder, manifest)
         if operation == "recover" or keep:
-            wait_for_core(serial, protocol, run)
+            wait_for_core(health, protocol, run, details["device"]["hardware_id"])
         if operation == "recover":
             set_needs_human(device_id, "")
             details["needs_human"] = False

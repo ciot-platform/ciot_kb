@@ -6,6 +6,7 @@ conditional write, so an edit made at the same moment would be lost.
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
@@ -17,10 +18,12 @@ from typing import Any
 
 import local_state as lab
 from ciot_client import Redactor
+from ciot_protos import CompareError
 
 SCHEMA = 1
 FIRMWARE = "ciot-platform/ciot_c"
-REPOSITORIES = {FIRMWARE, "ciot-platform/ciot_kb", "ciot-platform/ciot_protos", "ciot-platform/ciot_dart"}
+KNOWLEDGE = "ciot-platform/ciot_kb"
+REPOSITORIES = {FIRMWARE, KNOWLEDGE, "ciot-platform/ciot_protos", "ciot-platform/ciot_dart"}
 AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 REPORT_MARK = "<!-- ciot-lab-report -->"
 PAGE = 100
@@ -34,7 +37,12 @@ CHECKBOX = re.compile(r"(\s*(?:[-*+]|\d+[.)]) \[)([ xX])(\]\s+)(.*\S)\s*")
 LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
 HEADING = re.compile(r"#{1,6}\s+(.*?)\s*#*\s*")
 FENCE = re.compile(r"\s{0,3}(`{3,}|~{3,})")
-NEED = re.compile(r"(scenario|program):([A-Za-z0-9_-]+)@([a-z0-9-]+)|check:(.+)")
+NEED = re.compile(
+    r"(?P<kind>(?:scenario|program)(?=:[^@]+@)|check|kb-check|release(?=:(?:new|tag|published)$)|protos)"
+    r":(?P<name>(?<=check:).+|[\w./-]+)(?:@(?P<target>[a-z0-9-]+))?"
+)
+VERSION = re.compile(r"^#define\s+CIOT_VER\s+(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$", re.MULTILINE)
+COMMIT = re.compile(r"[0-9a-f]{40}")
 STEP = re.compile(r"(?:cleanup )?step \d+ \(\w+\)")
 WRITES = (
     ("POST", re.compile(r"repos/([^/]+/[^/]+)/issues"), {"title", "body"}),
@@ -162,7 +170,18 @@ def plan_path(repository: str, number: int) -> Path:
     return lab.state_path().parent / "issues" / f"{repository.replace('/', '_')}_{number}.json"
 
 
-def make_plan(github: Github, repository: str, number: int, commit: str) -> dict[str, Any]:
+def split_need(need: str) -> tuple[str, str, str]:
+    """Return the kind, the name, and the target, which is empty for evidence that has none."""
+    match = NEED.fullmatch(need)
+    if not match or bool(match["target"]) != (match["kind"] in ("scenario", "program")):
+        raise ValueError(
+            "expected scenario:NAME@TARGET, program:NAME@TARGET, check:NAME, kb-check:NAME, release:new, release:tag, "
+            f"release:published, or protos:BRANCH, not {need}"
+        )
+    return match["kind"], match["name"], match["target"] or ""
+
+
+def make_plan(github: Github, repository: str, number: int, commit: str, kb_commit: str = "") -> dict[str, Any]:
     """Write the plan file. The classification of items that did not change is kept."""
     issue = read_issue(github, repository, number)
     path = plan_path(repository, number)
@@ -183,7 +202,7 @@ def make_plan(github: Github, repository: str, number: int, commit: str) -> dict
         raise IssueError(f"{repository}#{number} has no checklist")
     plan = {
         "schema": SCHEMA, "issue": f"{repository}#{number}", "title": issue["title"], "commit": commit,
-        "known_defects": defects, "items": items,
+        "kb_commit": kb_commit, "known_defects": defects, "items": items,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -197,7 +216,7 @@ def load_plan(path: Path, reference: str, scenarios: dict[str, dict[str, Any]]) 
         raise ValueError(f"no plan was found at {path}; run issue plan first") from None
     if plan.get("schema") != SCHEMA or plan.get("issue") != reference:
         raise ValueError(f"{path} is not a plan for {reference}")
-    if not re.fullmatch(r"[0-9a-f]{40}", plan.get("commit", "")):
+    if not COMMIT.fullmatch(plan.get("commit", "")):
         raise ValueError("the commit of the plan must be a full commit hash")
     for item in plan["items"]:
         label = f"item '{item['text'][:60]}'"
@@ -205,6 +224,8 @@ def load_plan(path: Path, reference: str, scenarios: dict[str, dict[str, Any]]) 
             raise ValueError(f"{label}: use only one of needs, human, and not_applicable")
         for need in item.get("needs", []):
             check_need(need, label, scenarios)
+            if need.startswith("kb-check:") and not COMMIT.fullmatch(plan.get("kb_commit", "")):
+                raise ValueError(f"{label}: kb_commit of the plan must be a full commit hash of ciot_kb")
     for need, issue in plan.get("known_defects", {}).items():
         check_need(need, "known_defects", scenarios)
         if not REFERENCE.fullmatch(issue):
@@ -213,10 +234,10 @@ def load_plan(path: Path, reference: str, scenarios: dict[str, dict[str, Any]]) 
 
 
 def check_need(need: str, label: str, scenarios: dict[str, dict[str, Any]]) -> None:
-    match = NEED.fullmatch(need)
-    if not match:
-        raise ValueError(f"{label}: expected scenario:NAME@TARGET, program:NAME@TARGET, or check:NAME, not {need}")
-    kind, name, target, _ = match.groups()
+    try:
+        kind, name, target = split_need(need)
+    except ValueError as error:
+        raise ValueError(f"{label}: {error}") from None
     if kind == "scenario":
         if name not in scenarios:
             raise ValueError(f"{label}: unknown scenario {name}")
@@ -227,12 +248,17 @@ def check_need(need: str, label: str, scenarios: dict[str, dict[str, Any]]) -> N
 class Evidence:
     """Finds what was recorded for one commit. Nothing that a session merely claims can pass."""
 
-    def __init__(self, commit: str, scenarios: dict[str, dict[str, Any]], folder: Path, github: Github) -> None:
-        self.commit = commit
+    def __init__(
+        self, plan: dict[str, Any], scenarios: dict[str, dict[str, Any]], folder: Path, github: Github,
+        compare_protos: Callable[[str, str], list[str]] | None = None,
+    ) -> None:
+        self.commit = plan["commit"]
+        self.kb_commit = plan.get("kb_commit", "")
+        self.compare_protos = compare_protos
         self.scenarios = scenarios
         self.github = github
         self._runs = [self._summary(path) for path in sorted(folder.glob("*/summary.json"))]
-        self._checks: list[dict[str, Any]] | None = None
+        self._checks: dict[str, list[dict[str, Any]]] = {}
 
     @staticmethod
     def _summary(path: Path) -> dict[str, Any]:
@@ -258,17 +284,63 @@ class Evidence:
         return {name for name in names if name and name != "host"}
 
     def find(self, need: str) -> dict[str, Any]:
-        kind, name, target, check = NEED.fullmatch(need).groups()  # type: ignore[union-attr]
-        found = self._check(check) if check else self._recorded(kind, name, target)
+        kind, name, target = split_need(need)
+        try:
+            if kind == "check":
+                found = self._check(FIRMWARE, self.commit, name)
+            elif kind == "kb-check":
+                found = self._check(KNOWLEDGE, self.kb_commit, name)
+            elif kind == "release":
+                found = self._release(name)
+            elif kind == "protos":
+                found = self._protos(name)
+            else:
+                found = self._recorded(kind, name, target)
+        except IssueError as error:
+            found = {"result": "blocked", "reason": f"GitHub could not be read: {error}"}
         return {"need": need, **found}
 
-    def _check(self, name: str) -> dict[str, Any]:
-        if self._checks is None:
-            try:
-                self._checks = self.github.pages(f"repos/{FIRMWARE}/commits/{self.commit}/check-runs", "check_runs")
-            except IssueError as error:
-                return {"result": "blocked", "reason": f"the CI checks could not be read: {error}"}
-        runs = [run for run in self._checks if run["name"] == name]
+    def _protos(self, branch: str) -> dict[str, Any]:
+        """Compare the generated files with the sources. A passed build only proves that they compile."""
+        if self.compare_protos is None:
+            return {"result": "blocked", "reason": "the ciot_protos checkout was not found"}
+        try:
+            differences = self.compare_protos(self.commit, branch)
+        except CompareError as error:
+            return {"result": "blocked", "reason": str(error)}
+        return {"result": "fail" if differences else "pass", "reason": "; ".join(differences)}
+
+    def _release(self, state: str) -> dict[str, Any]:
+        """Look for the stable tag of the candidate: absent before the promotion, and there with a release after it."""
+        content = self.github.read(f"repos/{FIRMWARE}/contents/include/ciot.h?ref={self.commit}")["content"]
+        version = VERSION.search(base64.b64decode(content).decode("utf-8", errors="replace"))
+        if not version:
+            return {"result": "blocked", "reason": "the version of the candidate could not be read"}
+        tag = f"v{'.'.join(version.groups())}"
+        refs = self.github.read(f"repos/{FIRMWARE}/git/matching-refs/tags/{tag}")
+        if not any(ref["ref"] == f"refs/tags/{tag}" for ref in refs):
+            if state == "new":
+                return {"result": "pass", "reason": f"there is no tag {tag}"}
+            return {"result": "blocked", "reason": f"there is no tag {tag} yet; this step comes after the promotion"}
+        # The promotion adds a merge commit, so the tag is on the candidate or after it.
+        status = self.github.read(f"repos/{FIRMWARE}/compare/{self.commit}...{tag}")["status"]
+        if status not in ("identical", "ahead"):
+            return {"result": "fail", "reason": f"tag {tag} exists and does not contain the candidate"}
+        if state == "new":
+            return {"result": "blocked", "reason": f"tag {tag} already contains the candidate; only a report from before it can tell"}
+        if state == "tag":
+            return {"result": "pass", "reason": f"tag {tag} contains the candidate"}
+        release = next((item for item in self.github.pages(f"repos/{FIRMWARE}/releases") if item["tag_name"] == tag), None)
+        if release is None:
+            return {"result": "blocked", "reason": f"tag {tag} has no release yet"}
+        if release["draft"] or release["prerelease"]:
+            return {"result": "fail", "reason": f"the release of {tag} is a {'draft' if release['draft'] else 'pre-release'}"}
+        return {"result": "pass", "reason": f"{tag} is a normal release", "url": release["html_url"]}
+
+    def _check(self, repository: str, commit: str, name: str) -> dict[str, Any]:
+        if repository not in self._checks:
+            self._checks[repository] = self.github.pages(f"repos/{repository}/commits/{commit}/check-runs", "check_runs")
+        runs = [run for run in self._checks[repository] if run["name"] == name]
         if not runs:
             return {"result": "blocked", "reason": "CI has no such check for this commit"}
         states = {run["conclusion"] or run["status"] for run in runs}
@@ -337,13 +409,14 @@ def classify(item: dict[str, Any], planned: dict[str, Any] | None, evidence: Evi
 
 class Reporter:
     def __init__(
-        self, github: Github, plan: dict[str, Any], scenarios: dict[str, dict[str, Any]], runs: Path, known: Iterable[str]
+        self, github: Github, plan: dict[str, Any], scenarios: dict[str, dict[str, Any]], runs: Path, known: Iterable[str],
+        compare_protos: Callable[[str, str], list[str]] | None = None,
     ) -> None:
         self.github = github
         self.plan = plan
         self.scenarios = scenarios
         self.repository, self.number = parse_reference(plan["issue"])
-        self.evidence = Evidence(plan["commit"], scenarios, runs, github)
+        self.evidence = Evidence(plan, scenarios, runs, github, compare_protos)
         self.redactor = Redactor()
         for value in known:
             self.redactor.learn_value(value)
@@ -380,7 +453,7 @@ class Reporter:
         failed = {need["need"]: need for item in items for need in item["needs"] if need["result"] == "fail"}
         found = []
         for name, need in sorted(failed.items()):
-            kind, scenario, target, _ = NEED.fullmatch(name).groups()  # type: ignore[union-attr]
+            kind, scenario, target = split_need(name)
             planned = self.plan.get("known_defects", {}).get(name, "")
             if planned or kind != "scenario":
                 why = "already reported" if planned else "only scenarios describe a defect well enough to file it"
@@ -490,7 +563,7 @@ class Reporter:
         if need.get("failures") and need["runs"] > need["failures"]:
             text += f", failed in {need['failures']} of {need['runs']} runs"
         if need.get("url"):
-            text += f", [CI]({need['url']})"
+            text += f", [{'release' if need['need'].startswith('release:') else 'CI'}]({need['url']})"
         return text + (f", {self.clean(need['reason'])}" if need["reason"] else "")
 
     def publish(self, found: dict[str, Any]) -> dict[str, Any]:
