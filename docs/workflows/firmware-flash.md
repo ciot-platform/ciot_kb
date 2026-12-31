@@ -65,5 +65,4 @@ These checks do not read the source: firmware can still contain code that writes
 
 ## Limitations
 
-- ESP8266 images cannot be written yet, because their manifest has no flash offsets.
-- These commands were tested with simulated programmers only. Confirm them on each board before relying on them.
+- On an ESP32, an ESP32-S3, and an ESP8266, a known-good image was saved, firmware that hangs on purpose was written, and `recover` brought the board back. `nrfjprog` was tested only with a simulated programmer.
