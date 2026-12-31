@@ -34,8 +34,9 @@ Each target, transport, and operation is `runnable` or `blocked`. A blocked entr
 | Item | Source |
 |---|---|
 | Repositories | `CIOT_PATH`, then the folder that contains this repository |
-| ESP-IDF | `IDF_PATH`, then the list kept by the Espressif Installation Manager |
+| ESP-IDF | `IDF_PATH`, then the list kept by the Espressif Installation Manager. `CIOT_IDF_VERSION` selects a version. |
 | ESP8266 RTOS SDK | `ESP8266_RTOS_SDK_PATH`, then `IDF_PATH` when it points to that SDK |
+| Python of the ESP8266 SDK | `ESP8266_PYTHON`, then `PATH`. It must have the packages that the SDK requires. |
 | nRF5 SDK | `NRF_PATH`, with the folder name expected by `ciot_c/common/common.mk` |
 | Other tools | `PATH` |
 
