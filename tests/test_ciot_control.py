@@ -112,6 +112,7 @@ class ControlCase(unittest.TestCase):
             mock.patch.object(lab, "discover_ports", return_value=[{"port": "PORT1", "usb_instance_id": "USB-1"}]),
             mock.patch.object(ciot_control, "UartTransport", side_effect=lambda *_: self.firmware),
             mock.patch.object(ciot_control, "HttpTransport", side_effect=lambda *_: self.firmware),
+            mock.patch("ciot_flash.HttpTransport", side_effect=lambda *_: self.firmware),
             mock.patch.object(ciot_control, "CONNECT_SECONDS", 0),
             mock.patch.object(ciot_control, "RESTART_SECONDS", 0.2),
             mock.patch.object(ciot_control.time, "sleep"),

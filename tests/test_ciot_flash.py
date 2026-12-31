@@ -305,6 +305,28 @@ class EspTests(FlashCase):
             self.assertEqual(ciot_flash.chip_target(output), target)
 
 
+class HttpHealthTests(FlashCase):
+    def test_health_can_be_asked_over_the_network(self) -> None:
+        self.assertEqual(self.operate("flash", Board(), keep=True, kind="http")["result"], "blocked")
+        self.change(endpoints={"runtime": {"protocol": "http", "host": "192.0.2.1", "port": 5050, "path": "/v1/device"}})
+        self.assertEqual(self.operate("flash", Board(), keep=True, kind="http")["result"], "pass")
+        self.assertEqual(self.operate("recover", Board(), kind="http")["result"], "pass")
+        for call in self.health.call_args_list:
+            self.assertEqual(call.args[0].url, "http://192.0.2.1:5050/v1/device")
+            self.assertEqual(call.args[3], f"mac-{MAC}")
+
+    def test_another_board_at_the_address_is_not_healthy(self) -> None:
+        core = SimpleNamespace(data=SimpleNamespace(ciot=SimpleNamespace(info=SimpleNamespace(ifaces=[1, 2]))))
+        info = SimpleNamespace(device_id=bytes.fromhex(MAC.replace(":", "")))
+        answer = SimpleNamespace(message=SimpleNamespace(data=SimpleNamespace(sys=SimpleNamespace(info=info))))
+        client = SimpleNamespace(
+            protocol=SimpleNamespace(IfaceType=SimpleNamespace(IFACE_TYPE_SYS=2), DataType=mock.Mock()), get_data=lambda *_: answer
+        )
+        ciot_flash.check_address(client, core, f"mac-{MAC}")
+        with self.assertRaises(ciot_flash.Failed):
+            ciot_flash.check_address(client, core, "mac-aa:bb:cc:00:00:02")
+
+
 class NrfTests(FlashCase):
     target = "nrf52-pca10040"
     recovery = "jlink"
@@ -347,7 +369,7 @@ class NrfTests(FlashCase):
 
         with mock.patch.object(ciot_flash, "run_tool", tool):
             ciot_flash.operate("recover", "board", "me", "runtime", ESPTOOL, [])
-        self.assertGreater(ciot_flash.OPERATION_SECONDS, sum(limits) + ciot_flash.HEALTH_SECONDS)
+        self.assertGreater(ciot_flash.OPERATION_SECONDS, sum(limits) + ciot_flash.NETWORK_HEALTH_SECONDS)
 
     def test_recover_never_removes_readback_protection(self) -> None:
         self.operate("flash", Board(), keep=True)
@@ -420,7 +442,7 @@ class HealthTests(unittest.TestCase):
             mock.patch.object(ciot_flash.time, "monotonic", clock.monotonic),
             mock.patch.object(ciot_flash.time, "sleep", clock.sleep),
         ):
-            ciot_flash.wait_for_core({"port": "PORT1", "baud": 115200}, protocol, run)
+            ciot_flash.wait_for_core(SimpleNamespace(kind="uart"), protocol, run)
         return run
 
     def test_steady_core_is_healthy(self) -> None:

@@ -594,6 +594,8 @@ def board_operation(args: argparse.Namespace) -> int:
         options["keep"] = args.save_known_good
     if args.command != "reset":
         options["baud"] = args.baud
+    if args.command in ("flash", "recover"):
+        options["kind"] = args.transport
     if args.command == "recover" or options.get("keep"):
         options["protocol"] = load_protocol(str(ciot_c_path() / "scripts"))
     source = find_repo("ciot_c")["path"]
@@ -848,10 +850,14 @@ def parser() -> argparse.ArgumentParser:
         operator.add_argument("--profile", default="runtime", help="saved serial profile")
         if name != "reset":
             operator.add_argument("--baud", type=int, default=FLASH_BAUD, help="programming speed of ESP boards")
+        if name in ("flash", "recover"):
+            operator.add_argument(
+                "--transport", choices=("uart", "http"), default="uart", help="how the Core is asked whether the firmware works"
+            )
         if name == "flash":
             operator.add_argument("--manifest", type=Path, help="build manifest; the default is the last example build")
             operator.add_argument(
-                "--save-known-good", action="store_true", help="keep the image for recover, if the Core answers over UART"
+                "--save-known-good", action="store_true", help="keep the image for recover, if the Core answers"
             )
         operator.set_defaults(handler=board_operation)
     add_control_commands(subcommands)

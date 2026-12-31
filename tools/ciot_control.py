@@ -20,7 +20,7 @@ from ciot_client import (  # noqa: E402
     TransportError,
     UartTransport,
 )
-from ciot_flash import ESP_TARGETS, Failed, Refused  # noqa: E402
+from ciot_flash import ESP_TARGETS, Failed, Refused, http_transport  # noqa: E402
 from ciot_run import Run, refused  # noqa: E402
 
 HOST_URL = "http://127.0.0.1:5050/v1/device"
@@ -64,15 +64,7 @@ def board_transport(
         if not serial.get("port"):
             raise Refused(f"device {device_id} has no saved serial profile {profile or 'runtime'}")
         return device, UartTransport(serial["port"], serial["baud"])
-    found = [
-        item
-        for name, item in device.get("endpoints", {}).items()
-        if item["protocol"] == "http" and profile in (None, name)
-    ]
-    if len(found) != 1:
-        raise Refused(f"device {device_id} has {len(found)} matching http endpoints; save one, or select it with --profile")
-    route = found[0].get("path", "")
-    return device, HttpTransport(f"http://{found[0]['host']}:{found[0].get('port') or 80}/{route.lstrip('/')}")
+    return device, http_transport(device_id, device, profile)
 
 
 class Session:
