@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -43,6 +44,9 @@ class FakeGithub:
         self.comments: list[dict] = []
         self.issues: list[dict] = []
         self.checks: list[dict] = []
+        self.kb_checks: list[dict] = []
+        self.tags: dict[str, str] = {}
+        self.releases: list[dict] = []
         self.writes: list[tuple[str, str, dict]] = []
 
     def __call__(self, method: str, path: str, payload: dict | None = None):
@@ -62,7 +66,16 @@ class FakeGithub:
         if path == "user":
             return {"login": "lab"}
         if path.endswith("/check-runs"):
-            return {"check_runs": self.checks}
+            return {"check_runs": self.kb_checks if "/ciot_kb/" in path else self.checks}
+        if path.endswith("/contents/include/ciot.h"):
+            return {"content": base64.b64encode(b"#define CIOT_VER 1, 2,3 ,4\r\n".replace(b"\r", b"")).decode()}
+        if "/git/matching-refs/tags/" in path:
+            # GitHub returns every tag that starts with the name.
+            return [{"ref": f"refs/tags/{tag}"} for tag in self.tags if tag.startswith(path.rpartition("/")[2])]
+        if "/compare/" in path:
+            return {"status": self.tags[path.rpartition("...")[2]]}
+        if path.endswith("/releases"):
+            return self.releases
         if path.endswith("/comments"):
             return self.comments
         if path.endswith("/issues"):
@@ -104,9 +117,9 @@ class IssueCase(unittest.TestCase):
     def write(self, plan: dict) -> None:
         tool.plan_path("ciot-platform/ciot_c", 7).write_text(json.dumps(plan), encoding="utf-8")
 
-    def report(self, publish: bool = False, known: tuple[str, ...] = ()) -> dict:
+    def report(self, publish: bool = False, known: tuple[str, ...] = (), protos=None) -> dict:
         plan = tool.load_plan(tool.plan_path("ciot-platform/ciot_c", 7), ISSUE, SCENARIOS)
-        reporter = tool.Reporter(tool.Github(self.github), plan, SCENARIOS, self.folder / "runs", known)
+        reporter = tool.Reporter(tool.Github(self.github), plan, SCENARIOS, self.folder / "runs", known, protos)
         return tool.make_report(reporter, publish)
 
     def result(self, report: dict, text: str) -> str:
@@ -222,6 +235,50 @@ class EvidenceTests(IssueCase):
         self.assertEqual(self.core(), "blocked")
         self.record(kind="run", program="C:\\build\\tests.exe", exit_code=0)
         self.assertEqual(self.core(), "pass")
+
+    def test_checks_of_the_knowledge_base_use_its_own_commit(self) -> None:
+        self.github.checks = [{"name": "validate", "status": "completed", "conclusion": "failure", "html_url": "c"}]
+        self.github.kb_checks = [{"name": "validate", "status": "completed", "conclusion": "success", "html_url": "k"}]
+        self.plan(core={"needs": ["kb-check:validate"]})
+        with self.assertRaisesRegex(ValueError, "kb_commit"):
+            self.report()
+        plan = tool.make_plan(tool.Github(self.github), "ciot-platform/ciot_c", 7, COMMIT, "b" * 40)
+        self.assertEqual(plan["items"][0]["needs"], ["kb-check:validate"])
+        self.assertEqual(self.result(self.report(), "Core works"), "pass")
+
+    def test_the_stable_tag_before_and_after_the_promotion(self) -> None:
+        def results() -> list[str]:
+            found = []
+            for state in ("new", "tag", "published"):
+                self.plan(core={"needs": [f"release:{state}"]})
+                found.append(self.result(self.report(), "Core works"))
+            return found
+
+        tag = "v1.2.3.4"
+        self.github.tags = {f"{tag}-beta": "identical"}
+        self.assertEqual(results(), ["pass", "blocked", "blocked"])
+        self.github.tags[tag] = "diverged"
+        self.assertEqual(results(), ["fail", "fail", "fail"])
+        self.github.tags[tag] = "ahead"
+        self.assertEqual(results(), ["blocked", "pass", "blocked"])
+        release = {"tag_name": tag, "draft": False, "prerelease": True, "html_url": "https://github.com/r"}
+        self.github.releases = [release]
+        self.assertEqual(results(), ["blocked", "pass", "fail"])
+        release["prerelease"] = False
+        self.assertEqual(results(), ["blocked", "pass", "pass"])
+
+    def test_generated_protobuf_files(self) -> None:
+        def fails(_commit: str, _branch: str) -> list[str]:
+            raise tool.CompareError("grpcio-tools is not installed")
+
+        self.plan(core={"needs": ["protos:develop"]})
+        for compare, expected in (
+            (None, "blocked"), (fails, "blocked"), (lambda commit, branch: [], "pass"),
+            (lambda commit, branch: [f"{branch} {commit[:2]}"], "fail"),
+        ):
+            report = self.report(protos=compare)
+            self.assertEqual(self.result(report, "Core works"), expected)
+        self.assertEqual(report["items"][0]["needs"][0]["reason"], "develop aa")
 
     def test_ci_checks(self) -> None:
         self.plan(core={"needs": ["check:Host / Linux"]})
