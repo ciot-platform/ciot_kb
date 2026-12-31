@@ -27,7 +27,7 @@ from ciot_run import HostProgram, Run, find_program, refused
 
 SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
 SCHEMA = 1
-TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040")
+TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040", "nrf52840-pca10059")
 # Joins the Wi-Fi network by itself, so the board can be reached over HTTP.
 NETWORK_CONFIG = "examples/testbench/esp32/sdkconfig.network"
 NETWORK_TARGETS = ("esp32", "esp32s3")
@@ -40,6 +40,7 @@ TESTBENCH = {
     "esp32s3": "examples/testbench/esp32",
     "esp8266": "examples/testbench/esp8266",
     "nrf52-pca10040": "examples/testbench/nrf",
+    "nrf52840-pca10059": "examples/testbench/nrf",
 }
 MAX_SECONDS, CLEANUP_SECONDS, REQUEST_SECONDS = 3600, 60, 5.0
 MAX_STEPS, MAX_BURST, MAX_FLOOD = 100, 32, 1000

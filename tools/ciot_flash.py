@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -21,7 +22,10 @@ from ciot_client import CiotClient, ClientError, HttpTransport, Redactor, Transp
 from ciot_run import BOOT_LOOP, Run, refused  # noqa: E402
 
 ESP_TARGETS = {"esp32", "esp32s3", "esp8266"}
+DONGLE = "nrf52840-pca10059"
 RECOVERY = {"esptool-uart": ESP_TARGETS, "jlink": {"nrf52-pca10040"}}
+# The programmer of each target. The dongle has none that can recover it: hung firmware needs its RESET button.
+PROGRAMMERS = {**dict.fromkeys(ESP_TARGETS, "esptool"), "nrf52-pca10040": "nrfjprog", DONGLE: "nrfutil"}
 FLASH_BAUD = 460800
 IDENTIFY_SECONDS, ERASE_SECONDS, WRITE_SECONDS, HEALTH_SECONDS = 60, 300, 600, 20
 # Over HTTP, the board has to join its network first.
@@ -36,6 +40,13 @@ OPERATION_SECONDS = 4 * IDENTIFY_SECONDS + ERASE_SECONDS + MAX_NRF_IMAGES * WRIT
 APPROTECT = range(0x10001208, 0x1000120C)
 # nRF52 FICR words with the unique number of the chip.
 NRF_DEVICE_ID = 0x10000060
+# USB IDs of the dongle: the CIOT firmware and the factory bootloader.
+DONGLE_APPLICATION, DONGLE_BOOTLOADER = ("1915", "520F"), ("1915", "521F")
+# Between the SoftDevice and the factory bootloader, which is the only way to write a dongle without a debug probe.
+DONGLE_AREA = range(0x27000, 0xE0000)
+# Hardware version of the factory bootloader, and SoftDevice S140 7.2.0.
+DONGLE_PACKAGE = ["--hw-version", "52", "--sd-req", "0x0100", "--application-version", "1"]
+DONGLE_SECONDS, REQUEST_SECONDS = 20, 2.0
 
 Execute = Callable[[str, list[str], float], str]
 
@@ -52,6 +63,10 @@ def known_good_manifest(device_id: str) -> Path:
     return lab.state_path().parent / "known-good" / lab.validate_name(device_id, "device id") / "manifest.json"
 
 
+def connected(port: str) -> bool:
+    return any(lab.port_matches_path(item, port) for item in lab.discover_ports())
+
+
 def authorize(operation: str, device_id: str, owner: str, profile: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return the device and its serial profile, and extend the lease over the operation."""
     path = lab.state_path()
@@ -59,11 +74,15 @@ def authorize(operation: str, device_id: str, owner: str, profile: str) -> tuple
         state = lab.load_state(path)
         device = state["devices"].get(device_id, {})
         serial = device.get("profiles", {}).get(profile, {}).get("serial", {})
-        if refusal := lab.device_refusal(state, device_id, operation, owner, serial.get("port"), []):
+        port = serial.get("port")
+        if operation == "flash" and device.get("target") == DONGLE and port and not connected(port):
+            # The port of the firmware is gone while the bootloader runs. The programmer then checks the board.
+            port = None
+        if refusal := lab.device_refusal(state, device_id, operation, owner, port, []):
             raise Refused(refusal[1])
         if not serial.get("port"):
             raise Refused(f"device {device_id} has no saved serial profile {profile}")
-        if not any(device["target"] in targets for targets in RECOVERY.values()):
+        if device["target"] not in PROGRAMMERS or operation == "erase" and device["target"] == DONGLE:
             raise Refused(f"target {device['target']} cannot be programmed by this command")
         lease = lab.active_lease(state, device_id)
         if not lease or lease["owner"] != owner:
@@ -144,11 +163,15 @@ def stage_image(manifest_path: Path, target: str, folder: Path) -> dict[str, Any
             raise Refused(f"{source} is not the file described by the manifest")
         if target not in ESP_TARGETS and any(area.start < APPROTECT.stop and APPROTECT.start < area.stop for area in hex_ranges(copy)):
             raise Refused(f"{source.name} would change the readback protection")
+        if target == DONGLE and any(area.start < DONGLE_AREA.start or area.stop > DONGLE_AREA.stop for area in hex_ranges(copy)):
+            raise Refused(f"{source.name} has data outside the application area of the dongle")
         artifacts.append({**item, "path": copy.name})
     if not any(item["role"] == "flash" for item in artifacts):
         raise Refused("the manifest has no image to write")
     if target not in ESP_TARGETS and len(artifacts) > MAX_NRF_IMAGES:
         raise Refused(f"the manifest has more than {MAX_NRF_IMAGES} images to write")
+    if target == DONGLE and [item["role"] for item in artifacts] != ["flash"]:
+        raise Refused("only an application can be written to the dongle")
     manifest["artifacts"] = artifacts
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
@@ -252,6 +275,128 @@ class NrfProgrammer:
             command = [*self.command, "--program", str(folder / item["path"]), "--sectorerase", "--verify"]
             self.execute(f"write {item['role']}", command, WRITE_SECONDS)
         self.reset()
+
+
+class DongleProgrammer:
+    """Write the nRF52840 dongle through its factory USB bootloader.
+
+    The bootloader and the firmware report the same USB serial number, which identifies the board. The board also
+    appears on another port in each of them.
+    """
+
+    def __init__(
+        self, command: list[str], operation: str, device_id: str, profile: str, serial: dict[str, Any], protocol: Any,
+        execute: Execute,
+    ) -> None:
+        self.command = [*command, "nrf5sdk-tools"]
+        self.operation = operation
+        self.device_id = device_id
+        self.profile = profile
+        self.serial = serial
+        self.protocol = protocol
+        self.execute = execute
+        self.number = ""
+        self.port = ""
+
+    def identify(self) -> str:
+        """Return the USB serial number. Before a write, this also starts the bootloader."""
+        if self.operation == "reset":
+            found = {port: number for port, number in dongle_ports(DONGLE_APPLICATION).items() if port == self.serial["port"]}
+        else:
+            found = self.start_bootloader()
+        self.port, self.number = next(iter(found.items()), ("", ""))
+        # Older firmware reports only zeros, and Windows makes up a name for a device without a number.
+        if not re.fullmatch(r"[0-9A-F]{12}", self.number) or not self.number.strip("0"):
+            raise Refused("the dongle does not report its USB serial number; write the testbench first")
+        return f"usb-{self.number.lower()}"
+
+    def start_bootloader(self) -> dict[str, str]:
+        running = dongle_ports(DONGLE_BOOTLOADER)
+        application = connected(self.serial["port"])
+        if running and application:
+            raise Refused("another dongle is already in its bootloader")
+        if application:
+            self.request("SYS_REQ_CMD_INIT_DFU")
+            running = wait_for(lambda: dongle_ports(DONGLE_BOOTLOADER))
+        if not running:
+            raise Refused("the bootloader did not start: press the RESET button of the dongle, and flash again")
+        if len(running) > 1:
+            raise Refused("more than one dongle is in its bootloader")
+        return running
+
+    def request(self, command: str) -> None:
+        """Send a SYS request that ends in a restart, so the answer can be missing."""
+        types, data = self.protocol.IfaceType, self.protocol.DataType
+        client = CiotClient(UartTransport(self.serial["port"], self.serial["baud"]), self.protocol, REQUEST_SECONDS)
+        try:
+            with client:
+                core = client.get_data(0, types.IFACE_TYPE_CIOT, data.DATA_TYPE_INFO)
+                position = list(core.message.data.ciot.info.ifaces).index(types.IFACE_TYPE_SYS)
+                client.request(position, types.IFACE_TYPE_SYS, self.protocol.MsgData(sys={"request": {"cmd": command}}))
+        except (ClientError, ValueError):
+            # What counts is what the board does next.
+            pass
+
+    def reset(self) -> None:
+        self.request("SYS_REQ_CMD_RESTART")
+        # Without this, the port of the firmware that is about to restart would be taken for the new one.
+        if not wait_for(lambda: not connected(self.port)):
+            raise Failed("the dongle did not restart: it needs firmware that answers, or its RESET button")
+        self.follow()
+
+    def erase(self) -> None:
+        raise Refused("the bootloader of the dongle cannot erase it")
+
+    def write(self, folder: Path, manifest: dict[str, Any]) -> None:
+        package = folder / "package.zip"
+        image = folder / manifest["artifacts"][0]["path"]
+        self.execute("package", [*self.command, "pkg", "generate", *DONGLE_PACKAGE, "--application", str(image), str(package)], IDENTIFY_SECONDS)
+        try:
+            with zipfile.ZipFile(package) as content:
+                parts = set(json.loads(content.read("manifest.json"))["manifest"])
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+            raise Refused(f"the package cannot be read: {error}") from error
+        if parts != {"application"}:
+            raise Refused(f"the package would also write: {', '.join(sorted(parts - {'application'})) or 'nothing'}")
+        # The bootloader compares the hash of what it received, and starts the application.
+        self.execute("write", [*self.command, "dfu", "usb-serial", "-pkg", str(package), "-p", self.port], WRITE_SECONDS)
+        package.unlink()
+        self.follow()
+
+    def follow(self) -> None:
+        """Save the port of the firmware that started, which can be a new one: the USB identity changed with it."""
+        port = wait_for(lambda: next((port for port, number in dongle_ports(DONGLE_APPLICATION).items() if number == self.number), ""))
+        if not port:
+            raise Failed("the firmware did not start its USB port")
+        identity = next((lab.port_usb_identity(item) for item in lab.discover_ports() if lab.port_matches_path(item, port)), "")
+        if not identity:
+            raise Failed(f"port {port} of the new firmware has no USB identity")
+        path = lab.state_path()
+        with lab.state_lock(path):
+            state = lab.load_state(path)
+            device = state["devices"][self.device_id]
+            if identity not in (identities := device.setdefault("usb_instance_ids", [])):
+                identities.append(identity)
+            device["profiles"][self.profile]["serial"]["port"] = self.serial["port"] = port
+            lab.save_state(path, state)
+
+
+def dongle_ports(usb_id: tuple[str, str]) -> dict[str, str]:
+    """Return the USB serial number behind each port with these USB IDs. The USB identity of a port may not have it."""
+    from serial.tools import list_ports
+
+    return {
+        port.device: (port.serial_number or "").upper()
+        for port in list_ports.comports()
+        if port.vid is not None and (f"{port.vid:04X}", f"{port.pid:04X}") == usb_id
+    }
+
+
+def wait_for(attempt: Callable[[], Any]) -> Any:
+    deadline = time.monotonic() + DONGLE_SECONDS
+    while not (found := attempt()) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    return found
 
 
 def run_tool(command: list[str], timeout: float) -> tuple[int, str]:
@@ -380,12 +525,14 @@ def operate(
         manifest = None
         try:
             device, serial = authorize(operation, device_id, owner, profile)
-            esp = device["target"] in ESP_TARGETS
-            command = tools["esptool" if esp else "nrfjprog"]
+            programmer = PROGRAMMERS[device["target"]]
+            command = tools.get(programmer)
             if not command:
-                raise Refused(f"{'esptool' if esp else 'nrfjprog'} was not found")
-            if (keep or operation == "recover") and not importlib.util.find_spec("serial"):
+                raise Refused(f"{programmer} was not found")
+            if (keep or operation == "recover" or device["target"] == DONGLE) and not importlib.util.find_spec("serial"):
                 raise Refused("Python package pyserial is not installed, so the firmware could not be checked")
+            if keep and device["target"] == DONGLE:
+                raise Refused("a known-good image has no use: the dongle cannot be recovered without its RESET button")
             if operation == "recover":
                 if device["target"] not in RECOVERY.get(device.get("recovery", ""), ()):
                     raise Refused(f"no automatic recovery method is recorded for device {device_id}")
@@ -398,12 +545,15 @@ def operate(
                 manifest = stage_image(manifest_path, device["target"], folder)
         except Refused as error:
             return refused(operation, device_id, str(error), known)
-        return perform(operation, device_id, device, serial, command, known, protocol, folder, manifest, keep, baud, health)
+        return perform(
+            operation, device_id, profile, device, serial, command, known, protocol, folder, manifest, keep, baud, health
+        )
 
 
 def perform(
     operation: str,
     device_id: str,
+    profile: str,
     device: dict[str, Any],
     serial: dict[str, Any],
     command: list[str],
@@ -431,7 +581,9 @@ def perform(
         shutil.copyfile(folder / "manifest.json", run.path / "build.json")
     execute = recorded(run)
     if device["target"] in ESP_TARGETS:
-        programmer: EspProgrammer | NrfProgrammer = EspProgrammer(command, device["target"], serial["port"], baud, execute)
+        programmer: EspProgrammer | NrfProgrammer | DongleProgrammer = EspProgrammer(command, device["target"], serial["port"], baud, execute)
+    elif device["target"] == DONGLE:
+        programmer = DongleProgrammer(command, operation, device_id, profile, serial, protocol, execute)
     else:
         programmer = NrfProgrammer(command, serial["port"], execute)
     failed: list[str] = []

@@ -28,6 +28,8 @@ DEFAULT_PROJECTS = {
     "esp32s3": "examples/esp32",
     "esp8266": "examples/esp8266",
     "nrf52-pca10040": "examples/nrf",
+    # examples/nrf has no project for the dongle.
+    "nrf52840-pca10059": "examples/testbench/nrf",
 }
 WIFI_SETTINGS = Path("examples") / "common" / "wifi_settings.local.h"
 SOFTDEVICE = Path("components") / "softdevice" / "s132" / "hex" / "s132_nrf52_7.2.0_softdevice.hex"
@@ -370,7 +372,8 @@ class Builder:
         sdk = Path(self.tools["nrf5_sdk_17"]["path"])
         gcc = self.tools["gnu_arm"]
         self.toolchain = {"gnu_arm": gcc, "nrf5_sdk_17": self.tools["nrf5_sdk_17"]}
-        folder = self.project / "pca10040" / "armgcc"
+        board = self.target.rpartition("-")[2]
+        folder = self.project / board / "armgcc"
         # The SDK makes variables and rules out of the output path, and a drive letter breaks them. So the build runs in
         # the output folder with a relative path, and the folders that the makefile names relative to itself are given.
         # Also not make -C, whose messages end up in the SDK's object list.
@@ -382,20 +385,22 @@ class Builder:
             f"GNU_VERSION={gcc['version']}", "GNU_PREFIX=arm-none-eabi", f"OUTPUT_DIRECTORY={self.build.name}",
             f"CIOT_BUILD_ID={self.build_id}", *(f"{name}={path.as_posix()}" for name, path in folders.items()),
         ], cwd=self.output)
-        return [
-            artifact(sdk / SOFTDEVICE, "softdevice"),
-            artifact(self.build / "pca10040.hex", "flash"),
-            artifact(self.build / "pca10040.out", "elf"),
-        ]
+        images = [artifact(self.build / f"{board}.hex", "flash"), artifact(self.build / f"{board}.out", "elf")]
+        # The dongle gets only an application: its USB bootloader stays, with the SoftDevice that is already there.
+        return images if board == "pca10059" else [artifact(sdk / SOFTDEVICE, "softdevice"), *images]
 
 
 def makefile_folders(makefile: Path) -> dict[str, Path]:
     """Return the folders that an nRF makefile of ciot_c names relative to itself."""
+    if not makefile.is_file():
+        raise BuildBlocked(f"{makefile} was not found; the build needs a newer ciot_c")
     text = makefile.read_text(encoding="utf-8")
     values: dict[str, str] = {}
-    for name in ("EXAMPLE_DIR", "APP_DIR"):
+    for name in ("EXAMPLE_DIR", "APP_DIR", "BOARD_DIR"):
         match = re.search(rf"^{name}\s*[:?]?=\s*(\S+)", text, re.MULTILINE)
         if not match:
+            if name == "BOARD_DIR":
+                continue
             raise BuildBlocked(f"{makefile} does not define {name}; the build needs a newer ciot_c")
         values[name] = match.group(1).replace("$(EXAMPLE_DIR)", values.get("EXAMPLE_DIR", ""))
     return {name: (makefile.parent / value).resolve() for name, value in values.items()}

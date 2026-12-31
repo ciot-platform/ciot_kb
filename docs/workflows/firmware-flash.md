@@ -20,7 +20,7 @@ python tools/ciot_lab.py recover --device <id> --owner <owner>
 | `--transport` | How `recover` and `--save-known-good` check the firmware: `uart`, the default, or `http` through the saved endpoint of the device |
 | `--baud` | Programming speed of ESP boards, 460800 by default |
 
-ESP boards are programmed with esptool over the saved port, and nRF52 with `nrfjprog` through the J-Link that owns the saved port.
+ESP boards are programmed with esptool over the saved port, and nRF52 with `nrfjprog` through the J-Link that owns the saved port. The [nRF52840 dongle](../platforms/nrf52840-pca10059.md) is written with `nrfutil` through its USB bootloader, and cannot be erased or recovered.
 
 ## Checks before writing
 

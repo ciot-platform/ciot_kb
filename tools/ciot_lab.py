@@ -23,7 +23,7 @@ import local_state as lab  # noqa: E402
 from ciot_build import DEFAULT_PROJECTS, build, local_secrets  # noqa: E402
 from ciot_client import load_protocol, redact  # noqa: E402
 from ciot_control import BLINK_MS, HOST_URL, control  # noqa: E402
-from ciot_flash import ESP_TARGETS, FLASH_BAUD, known_good_manifest, operate  # noqa: E402
+from ciot_flash import DONGLE, ESP_TARGETS, FLASH_BAUD, PROGRAMMERS, known_good_manifest, operate  # noqa: E402
 from ciot_issue import Github, IssueError, Reporter, load_plan, make_plan, make_report, parse_reference, plan_path  # noqa: E402
 from ciot_protos import CompareError, compare  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
@@ -36,7 +36,7 @@ from ciot_scenario import (  # noqa: E402
 )
 
 KB_ROOT = Path(__file__).resolve().parents[1]
-NRF_TARGETS = {"nrf52-pca10040", "nrf51", "nrf"}
+NRF_TARGETS = {"nrf52-pca10040", DONGLE, "nrf51", "nrf"}
 BUILD_TARGETS = tuple(DEFAULT_PROJECTS)
 PROGRAMMING = {"flash", "erase", "reset", "recover"}
 DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
@@ -183,6 +183,10 @@ def find_esptool(idf: list[dict[str, Any]]) -> list[str] | None:
     return next((command for command in commands if command_output([*command, "version"])), None)
 
 
+def programmers(idf: list[dict[str, Any]]) -> dict[str, list[str] | None]:
+    return {"esptool": find_esptool(idf), "nrfjprog": first_path("nrfjprog"), "nrfutil": first_path("nrfutil")}
+
+
 def find_esp8266_sdk() -> str:
     for name in ("ESP8266_RTOS_SDK_PATH", "IDF_PATH"):
         value = os.environ.get(name)
@@ -231,6 +235,7 @@ def find_tools() -> dict[str, Any]:
         "gnu_arm": tool(first_path("arm-none-eabi-gcc"), "-dumpfullversion"),
         "nrf5_sdk_17": {"path": find_nrf_sdk(), "version": ""},
         "nrfjprog": tool(first_path("nrfjprog"), "--version"),
+        "nrfutil": tool(first_path("nrfutil"), "--version"),
         "jlink": find_jlink(),
         "python_packages": {name: package_version(name) for name in ("protobuf", "pyserial", "paho-mqtt")},
     }
@@ -426,7 +431,11 @@ def operation_reasons(
         reasons = [reason] if (reason := lab.operation_block(device_id, device, operation, pins)) else []
 
     if operation in PROGRAMMING:
-        if target in NRF_TARGETS:
+        if target == DONGLE:
+            if operation in ("erase", "recover"):
+                return [f"{operation} is not available on {target}: only its USB bootloader can write it"]
+            reasons += capability_reasons(device, "dfu") + missing(context, nrfutil="nrfutil")
+        elif target in NRF_TARGETS:
             reasons += capability_reasons(device, "program-jlink")
             reasons += missing(context, nrfjprog="nrfjprog", jlink="J-Link software")
         elif target in ESP_TARGETS:
@@ -587,20 +596,19 @@ def monitor(args: argparse.Namespace) -> int:
 
 def board_operation(args: argparse.Namespace) -> int:
     options: dict[str, Any] = {}
+    target = lab.load_state(lab.state_path())["devices"].get(args.device, {}).get("target", "")
     if args.command == "flash":
-        state = lab.load_state(lab.state_path())
-        target = state["devices"].get(args.device, {}).get("target", "")
         options["manifest_path"] = args.manifest or lab.state_path().parent / "builds" / target / "manifest.json"
         options["keep"] = args.save_known_good
     if args.command != "reset":
         options["baud"] = args.baud
     if args.command in ("flash", "recover"):
         options["kind"] = args.transport
-    if args.command == "recover" or options.get("keep"):
+    if args.command == "recover" or options.get("keep") or target == DONGLE:
         options["protocol"] = load_protocol(str(ciot_c_path() / "scripts"))
     source = find_repo("ciot_c")["path"]
     known = local_secrets(Path(source)) if source else []
-    tools = {"esptool": find_esptool(find_idf(eim_files())), "nrfjprog": first_path("nrfjprog")}
+    tools = programmers(find_idf(eim_files()))
     return report_result(operate(args.command, args.device, args.owner, args.profile, tools, known, **options))
 
 
@@ -644,17 +652,17 @@ def pin_state(value: str) -> tuple[int, str]:
 def scenario_services(source: Path, protocol: Any) -> Services:
     context = Context(host_target(), find_tools(), {"ciot_c": find_repo("ciot_c")}, ports=[])
     known = local_secrets(source)
-    tools = {"esptool": find_esptool(context.tools["esp_idf"]), "nrfjprog": first_path("nrfjprog")}
+    tools = programmers(context.tools["esp_idf"])
 
     def repository() -> dict[str, Any]:
         return find_repo("ciot_c")
 
     def program(operation: str, device_id: str, owner: str, profile: str, manifest: Path) -> dict[str, Any]:
-        options = {"manifest_path": manifest} if operation == "flash" else {}
-        return operate(operation, device_id, owner, profile, tools, known, **options)
+        options: dict[str, Any] = {"manifest_path": manifest} if operation == "flash" else {}
+        return operate(operation, device_id, owner, profile, tools, known, protocol, **options)
 
     def program_reasons(target: str) -> list[str]:
-        name = "esptool" if target in ESP_TARGETS else "nrfjprog"
+        name = PROGRAMMERS[target]
         return [] if tools[name] else [f"{name} was not found"]
 
     return Services(

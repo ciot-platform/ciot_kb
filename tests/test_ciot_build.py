@@ -294,6 +294,19 @@ class FirmwareBuildTests(BuildTestCase):
             self.assertIn(f"APP_DIR={(examples / application).as_posix()}", command)
             makefile = (self.source / project / "pca10040" / "armgcc" / "Makefile").as_posix()
             self.assertEqual((cwd / "Makefile").read_text(encoding="utf-8"), f"include {makefile}\n")
+        self.assertEqual(self.build("nrf52840-pca10059", tools)["result"], "blocked")
+        dongle = "examples/testbench/nrf/pca10059"
+        self.write(f"{dongle}/armgcc/Makefile", "EXAMPLE_DIR := ../../../../nrf\nAPP_DIR := ../../..\nBOARD_DIR ?= ..\n")
+
+        def run_dongle(builder, step, command, cwd=None):
+            run(builder, step, command, cwd)
+            for path in list(builder.build.iterdir()):
+                path.rename(path.with_stem("pca10059"))
+
+        with mock.patch.object(ciot_build.Builder, "run", run_dongle):
+            manifest = self.build("nrf52840-pca10059", tools)
+        self.assertEqual([item["role"] for item in manifest["artifacts"]], ["flash", "elf"])
+        self.assertIn(f"BOARD_DIR={(self.source / dongle).as_posix()}", self.commands[-1][0])
         self.write("examples/nrf/pca10040/armgcc/Makefile", "all:\n")
         self.assertEqual(self.build("nrf52-pca10040", tools)["result"], "blocked")
 

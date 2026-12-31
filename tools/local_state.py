@@ -41,7 +41,7 @@ MAX_LEASE_SECONDS = 86400
 SHARED_ATTEMPTS, SHARED_PAUSE_SECONDS = 20, 0.05
 
 HOST_TARGETS = {"windows", "linux", "wsl"}
-ALLOWED_TARGETS = HOST_TARGETS | {"esp32", "esp32s3", "esp8266", "nrf52-pca10040", "nrf51", "nrf"}
+ALLOWED_TARGETS = HOST_TARGETS | {"esp32", "esp32s3", "esp8266", "nrf52-pca10040", "nrf52840-pca10059", "nrf51", "nrf"}
 READ_OPERATIONS = {"map", "monitor", "read"}
 GRANTABLE_OPERATIONS = {"configure", "dfu", "erase", "flash", "gpio", "ota", "recover", "reset"}
 IRREVERSIBLE_OPERATIONS = {"efuse", "flash-encryption", "readback-protection", "secure-boot"}
