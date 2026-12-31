@@ -35,7 +35,9 @@ START_SECONDS = 15
 MAX_BODY = 1024 * 1024
 MAX_PACKET = 256 * 1024
 MAX_EVENTS = 10000
-FAULTS = {"http": {"delay", "status", "truncate", "drop", "count"}, "mqtt": {"mute", "hold"}}
+FAULTS = {"http": {"delay", "status", "truncate", "drop", "count"}, "mqtt": {"mute", "hold", "stall"}}
+# Small, so that a client that is not read notices it after a few kilobytes.
+MQTT_RECEIVE_BUFFER = 4096
 USERNAME, PASSWORD = "CIOT_TEST_MQTT_USERNAME", "CIOT_TEST_MQTT_PASSWORD"
 
 
@@ -65,7 +67,16 @@ class Server(socketserver.ThreadingTCPServer):
         self.service = service
         self.connections: set[Any] = set()
         self.closed = False
-        super().__init__(address, handler)
+        super().__init__(address, handler, bind_and_activate=False)
+        try:
+            if size := getattr(service, "receive_buffer", 0):
+                # Accepted connections inherit it, but only when it is set before the server listens.
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+            self.server_bind()
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
 
     def process_request(self, request: Any, client_address: Any) -> None:
         self.connections.add(request)
@@ -267,7 +278,7 @@ class MqttHandler(socketserver.BaseRequestHandler):
             if kind != 1 or not self.connect(data):
                 return
             while self.packet(*self.read_packet()):
-                pass
+                self.stall()
             self.clean = True
             self.hold()
             self.closed_by = "broker"
@@ -278,6 +289,11 @@ class MqttHandler(socketserver.BaseRequestHandler):
             self.closed_by = "broker"
         except OSError:
             pass
+
+    def stall(self) -> None:
+        """Leave what this client sends in the network buffers, so that its writes block when they are full."""
+        while self.service.faults.get("stall") == self.client_id and not self.server.closed:  # type: ignore[attr-defined]
+            time.sleep(0.05)
 
     def hold(self) -> None:
         """After the goodbye, leave the connection open until the fault ends or the client closes it."""
@@ -461,6 +477,7 @@ class MqttHandler(socketserver.BaseRequestHandler):
 
 class MqttService(Service):
     handler = MqttHandler
+    receive_buffer = MQTT_RECEIVE_BUFFER
 
     def __init__(self, config: dict[str, Any], events: Path) -> None:
         super().__init__(config, events)

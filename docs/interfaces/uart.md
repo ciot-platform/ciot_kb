@@ -9,8 +9,8 @@ UART transports CIOT messages using the configured framing/decoder stack. It is 
 - public interface: [`include/ciot_uart.h`](https://github.com/ciot-platform/ciot_c/blob/develop/include/ciot_uart.h)
 - protocol definition: [`ciot/proto/v2/uart.proto`](https://github.com/ciot-platform/ciot_protos/blob/main/ciot/proto/v2/uart.proto)
 - common base: [`src/common/ciot_uart_base.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/common/ciot_uart_base.c)
-- implementations: [`src/esp32/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp32/ciot_uart.c), [`src/nrf/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_uart.c), [`src/win/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/win/ciot_uart.c)
-- stubs without a working driver: [`src/linux/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/linux/ciot_uart.c), [`src/esp8266/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp8266/ciot_uart.c)
+- implementations: [`src/esp32/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp32/ciot_uart.c), [`src/nrf/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/nrf/ciot_uart.c), [`src/win/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/win/ciot_uart.c), [`src/esp8266/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/esp8266/ciot_uart.c)
+- stub without a working driver: [`src/linux/ciot_uart.c`](https://github.com/ciot-platform/ciot_c/blob/develop/src/linux/ciot_uart.c)
 
 ## Operational workflow
 

@@ -264,6 +264,27 @@ class MqttTests(FixtureCase):
         with self.assertRaises(Empty):
             late.states.get(timeout=1)
 
+    def test_stalled_client_is_not_read_and_its_writes_block(self) -> None:
+        item = self.start("mqtt")
+        other = self.client(item, "other")
+        self.expect(other, "Success")
+        with socket.create_connection((item["bind"], item["port"]), timeout=2) as device:
+            device.sendall(b"\x10\x12\x00\x04MQTT\x04\x02\x00\x00\x00\x06device")
+            self.assertEqual(device.recv(4), b"\x20\x02\x00\x00")
+            self.lab("set", "--id", item["id"], "--owner", "me", "--fault", "stall=device")
+            packet = b"\x30\x83\x08\x00\x01t" + bytes(1024)
+            with self.assertRaises(TimeoutError):
+                for _ in range(5000):
+                    device.sendall(packet)
+            # The other clients are not affected.
+            other.publish("lab/one", b"x", 1).wait_for_publish(5)
+            before = len([event for event in self.events(item) if event["event"] == "publish"])
+            self.lab("set", "--id", item["id"], "--owner", "me", "--clear-faults")
+            deadline = time.monotonic() + 10
+            while len([event for event in self.events(item) if event["event"] == "publish"]) <= before + 3:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.1)
+
     def test_held_connection_stays_open_after_the_goodbye(self) -> None:
         def ends() -> list[tuple]:
             return [(event["client_id"], event["clean"], event["closed_by"]) for event in self.events(item) if event["event"] == "disconnect"]

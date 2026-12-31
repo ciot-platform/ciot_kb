@@ -12,6 +12,7 @@
 - [Linux and WSL](platforms/linux-wsl.md)
 - [ESP32](platforms/esp32.md)
 - [nRF52 PCA10040](platforms/nrf52-pca10040.md)
+- [nRF52840 dongle PCA10059](platforms/nrf52840-pca10059.md)
 - [Firmware build](workflows/firmware-build.md)
 - [Firmware flash and recovery](workflows/firmware-flash.md)
 - [Run evidence](workflows/run-evidence.md)

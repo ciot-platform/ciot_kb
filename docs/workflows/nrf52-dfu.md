@@ -4,6 +4,8 @@
 
 The nRF52 PCA10040 reference build uses DFU for firmware replacement and disables the CIOT OTA feature. This workflow is separate from ESP32 OTA and from `nrfjprog` application programming.
 
+The nRF52840 dongle is written only over DFU, by `ciot_lab.py flash`. See [nRF52840 dongle](../platforms/nrf52840-pca10059.md).
+
 ## Source index
 
 - DFU protocol: [`ciot/proto/v2/dfu.proto`](https://github.com/ciot-platform/ciot_protos/blob/main/ciot/proto/v2/dfu.proto)

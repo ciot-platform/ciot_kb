@@ -12,6 +12,9 @@ MARKDOWN = list(ROOT.rglob("*.md"))
 SKILLS_DIR = ROOT / ".github" / "skills"
 LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 HARDCODED_PORT = re.compile(r"\bCOM\d+\b|/dev/tty(?:USB|ACM)\d+\b")
+CREDENTIAL = re.compile(
+    r"(?i)\b\w*(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token)\w*[\"'`]?\s*[:=]\s*[\"'`](?![$<{%])[^\"'`\s]{4,}[\"'`]"
+)
 COPIED_C = re.compile(r"\btypedef\s+struct\b|^\s*message\s+\w+\s*\{", re.MULTILINE)
 
 
@@ -59,12 +62,15 @@ def link_errors() -> list[str]:
 def policy_errors() -> list[str]:
     errors: list[str] = []
     candidates = list(MARKDOWN)
-    candidates += list((ROOT / "templates").glob("*.json")) if (ROOT / "templates").exists() else []
+    for folder in ("templates", "scenarios"):
+        candidates += list((ROOT / folder).glob("*.json"))
     for file_path in candidates:
         relative = file_path.relative_to(ROOT).as_posix()
         text = file_path.read_text(encoding="utf-8")
         if port := HARDCODED_PORT.search(text):
             errors.append(f"{relative}: hardcoded serial port '{port.group(0)}'")
+        if CREDENTIAL.search(text):
+            errors.append(f"{relative}: a credential is written in the text")
         if schema := COPIED_C.search(text):
             errors.append(f"{relative}: copied C/protobuf definition starts with '{schema.group(0).strip()}'")
     return errors

@@ -28,7 +28,7 @@ Every technical claim should identify at least one canonical source in `ciot_c` 
 
 ## Validate a change
 
-1. Run `python tools/validate_kb.py`.
+1. Run `python tools/validate_kb.py`, and `python tools/check_links.py` when a link to another CIOT repository changed.
 2. Confirm links and symbol references resolve.
 3. Confirm examples contain no real port, secret, or copied schema.
 4. Update the capability matrix when support changes.

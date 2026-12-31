@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -305,6 +306,28 @@ class EspTests(FlashCase):
             self.assertEqual(ciot_flash.chip_target(output), target)
 
 
+class HttpHealthTests(FlashCase):
+    def test_health_can_be_asked_over_the_network(self) -> None:
+        self.assertEqual(self.operate("flash", Board(), keep=True, kind="http")["result"], "blocked")
+        self.change(endpoints={"runtime": {"protocol": "http", "host": "192.0.2.1", "port": 5050, "path": "/v1/device"}})
+        self.assertEqual(self.operate("flash", Board(), keep=True, kind="http")["result"], "pass")
+        self.assertEqual(self.operate("recover", Board(), kind="http")["result"], "pass")
+        for call in self.health.call_args_list:
+            self.assertEqual(call.args[0].url, "http://192.0.2.1:5050/v1/device")
+            self.assertEqual(call.args[3], f"mac-{MAC}")
+
+    def test_another_board_at_the_address_is_not_healthy(self) -> None:
+        core = SimpleNamespace(data=SimpleNamespace(ciot=SimpleNamespace(info=SimpleNamespace(ifaces=[1, 2]))))
+        info = SimpleNamespace(device_id=bytes.fromhex(MAC.replace(":", "")))
+        answer = SimpleNamespace(message=SimpleNamespace(data=SimpleNamespace(sys=SimpleNamespace(info=info))))
+        client = SimpleNamespace(
+            protocol=SimpleNamespace(IfaceType=SimpleNamespace(IFACE_TYPE_SYS=2), DataType=mock.Mock()), get_data=lambda *_: answer
+        )
+        ciot_flash.check_address(client, core, f"mac-{MAC}")
+        with self.assertRaises(ciot_flash.Failed):
+            ciot_flash.check_address(client, core, "mac-aa:bb:cc:00:00:02")
+
+
 class NrfTests(FlashCase):
     target = "nrf52-pca10040"
     recovery = "jlink"
@@ -347,7 +370,7 @@ class NrfTests(FlashCase):
 
         with mock.patch.object(ciot_flash, "run_tool", tool):
             ciot_flash.operate("recover", "board", "me", "runtime", ESPTOOL, [])
-        self.assertGreater(ciot_flash.OPERATION_SECONDS, sum(limits) + ciot_flash.HEALTH_SECONDS)
+        self.assertGreater(ciot_flash.OPERATION_SECONDS, sum(limits) + ciot_flash.NETWORK_HEALTH_SECONDS)
 
     def test_recover_never_removes_readback_protection(self) -> None:
         self.operate("flash", Board(), keep=True)
@@ -362,6 +385,174 @@ class NrfTests(FlashCase):
         self.assert_untouched(self.operate("flash", board, manifest_path=protect), board, "readback protection")
         reset_pin = self.build(self.target, uicr=f"{self.EXTENDED}:0812000015000000150000 00BC\n".replace(" ", ""))
         self.assertEqual(self.operate("flash", board, manifest_path=reset_pin)["result"], "pass")
+
+
+class Dongle:
+    """Stands in for nrfutil and for the USB ports of a dongle that runs its firmware or its bootloader."""
+
+    def __init__(self, mode: str = "firmware", serial: str = "C0FFEE000001", old_serial: str = "", enters: bool = True) -> None:
+        self.mode, self.serial, self.enters = mode, serial, enters
+        # Firmware from before the testbench can report another number.
+        self.firmware_serial = old_serial or serial
+        self.parts = {"application": {}}
+        self.others: list[tuple] = []
+        self.starts = True
+        self.commands: list[list[str]] = []
+
+    def usb(self) -> list[SimpleNamespace]:
+        own = {
+            "firmware": [("PORT1", 0x520F, self.firmware_serial)],
+            "written": [("PORT3", 0x520F, self.serial)],
+            "bootloader": [("PORT2", 0x521F, self.serial)],
+            "silent": [],
+        }[self.mode]
+        return [SimpleNamespace(device=port, vid=0x1915, pid=pid, serial_number=number) for port, pid, number in [*own, *self.others]]
+
+    def ports(self) -> list[dict]:
+        # As on Windows, where the identity of the port does not have the serial number.
+        return [{"port": item.device, "usb_instance_id": rf"USB\VID_1915&PID_{item.pid:04X}&MI_00\{item.device}"} for item in self.usb()]
+
+    def request(self, _programmer: object, command: str) -> None:
+        if command == "SYS_REQ_CMD_INIT_DFU" and self.enters:
+            self.mode = "bootloader"
+        if command == "SYS_REQ_CMD_RESTART" and self.enters:
+            self.mode = "silent"
+
+    def __call__(self, command: list[str], timeout: float) -> tuple[int, str]:
+        self.commands.append(command)
+        if "pkg" in command:
+            with zipfile.ZipFile(command[-1], "w") as package:
+                package.writestr("manifest.json", json.dumps({"manifest": self.parts}))
+        if "dfu" in command:
+            self.mode = "written" if self.starts else "silent"
+        return 0, ""
+
+
+class DongleTests(FlashCase):
+    target = ciot_flash.DONGLE
+    recovery = ""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.change(usb_instance_ids=[r"USB\VID_1915&PID_520F&MI_00\PORT1"])
+        # The waits are for the USB connection of a real board.
+        self.patch(mock.patch.object(ciot_flash, "DONGLE_SECONDS", 0))
+
+    def build(self, target: str, lines: str = ":020000040002F8\n:047000000102030482\n", role: str = "flash") -> Path:
+        path = super().build(target)
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        image = path.parent / "app.hex"
+        image.write_text(f"{lines}:00000001FF\n", encoding="ascii")
+        manifest["artifacts"] = [{"role": "flash", "path": str(image), "sha256": sha256(image)}]
+        if role != "flash":
+            manifest["artifacts"].append({"role": role, "path": str(image), "sha256": sha256(image)})
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return path
+
+    def run_on(self, dongle: Dongle, operation: str = "flash", **options) -> dict:
+        if operation == "flash":
+            options.setdefault("manifest_path", self.manifest)
+        with (
+            mock.patch.object(ciot_flash, "run_tool", dongle),
+            mock.patch.object(lab, "discover_ports", dongle.ports),
+            mock.patch("serial.tools.list_ports.comports", dongle.usb),
+            mock.patch.object(ciot_flash.DongleProgrammer, "request", lambda programmer, command: dongle.request(programmer, command)),
+        ):
+            return ciot_flash.operate(operation, "board", "me", "runtime", {"nrfutil": ["nrfutil"]}, [], object(), **options)
+
+    def test_flash_writes_an_application_and_follows_the_board_to_its_new_port(self) -> None:
+        dongle = Dongle(old_serial="000000000000")
+        summary = self.run_on(dongle)
+        self.assertEqual((summary["result"], summary["reasons"]), ("pass", []))
+        package, write = dongle.commands
+        self.assertEqual([name for name in package if name in ("--application", "--bootloader", "--softdevice")], ["--application"])
+        self.assertEqual(write[-2:], ["-p", "PORT2"])
+        device = self.device()
+        self.assertEqual(device["hardware_id"], "usb-c0ffee000001")
+        self.assertEqual(device["profiles"]["runtime"]["serial"]["port"], "PORT3")
+        self.assertIn(r"USB\VID_1915&PID_520F&MI_00\PORT3", device["usb_instance_ids"])
+
+    def test_flash_uses_a_bootloader_that_was_started_with_the_button(self) -> None:
+        self.assertEqual(self.run_on(Dongle("bootloader"))["result"], "pass")
+
+    def test_only_the_bootloader_of_this_board_is_written(self) -> None:
+        other = ("PORT8", 0x521F, "C0FFEE000009")
+        self.assertEqual(self.run_on(Dongle("bootloader"))["result"], "pass")
+        cases = {
+            "press the RESET button": Dongle(old_serial="000000000000", enters=False),
+            "not the one known": Dongle("bootloader", serial="C0FFEE000002"),
+            "more than one": Dongle("bootloader"),
+            "another dongle": Dongle(),
+        }
+        self.change(profiles={"runtime": {"serial": {"port": "PORT1", "baud": 115200}}})
+        cases["more than one"].others = cases["another dongle"].others = [other]
+        for reason, dongle in cases.items():
+            with self.subTest(reason):
+                summary = self.run_on(dongle)
+                self.assertEqual(summary["result"], "blocked", summary["reasons"])
+                self.assertIn(reason, summary["reasons"][0])
+                self.assertEqual(dongle.commands, [])
+
+    def test_bootloader_of_another_registered_board_is_not_written(self) -> None:
+        state = lab.load_state(self.state)
+        state["devices"]["other"] = {"target": self.target, "hardware_id": "usb-c0ffee000001"}
+        lab.save_state(self.state, state)
+        dongle = Dongle("bootloader")
+        summary = self.run_on(dongle)
+        self.assertEqual((summary["result"], dongle.commands), ("blocked", []))
+        self.assertIn("device other", summary["reasons"][0])
+
+    def test_board_without_a_serial_number_is_refused(self) -> None:
+        for number in ("000000000000", "7&3203F28D&0&3", ""):
+            with self.subTest(number):
+                dongle = Dongle("bootloader", serial=number)
+                self.assertEqual((self.run_on(dongle)["result"], dongle.commands), ("blocked", []))
+
+    def test_nothing_outside_the_application_area_is_written(self) -> None:
+        images = {
+            "before the area": ":020000040002F8\n:046FFE000102030485\n",
+            "SoftDevice": ":0400000001020304F2\n",
+            "bootloader": ":02000004000DED\n:04FFFE0001020304F5\n",
+            "UICR": ":020000041000EA\n:0412080000FFFFFFE5\n",
+        }
+        for name, lines in images.items():
+            with self.subTest(name):
+                dongle = Dongle()
+                summary = self.run_on(dongle, manifest_path=self.build(self.target, lines))
+                self.assertEqual((summary["result"], dongle.commands, dongle.mode), ("blocked", [], "firmware"))
+                self.assertIn("readback protection" if name == "UICR" else "outside the application area", summary["reasons"][0])
+        summary = self.run_on(Dongle(), manifest_path=self.build(self.target, role="softdevice"))
+        self.assertIn("only an application", summary["reasons"][0])
+
+    def test_package_with_more_than_the_application_is_not_written(self) -> None:
+        dongle = Dongle()
+        dongle.parts["bootloader"] = {}
+        summary = self.run_on(dongle)
+        self.assertEqual((summary["result"], summary["reasons"]), ("blocked", ["the package would also write: bootloader"]))
+        self.assertFalse([command for command in dongle.commands if "dfu" in command])
+
+    def test_firmware_that_does_not_start_fails(self) -> None:
+        dongle = Dongle()
+        dongle.starts = False
+        summary = self.run_on(dongle)
+        self.assertEqual((summary["result"], summary["reasons"]), ("fail", ["the firmware did not start its USB port"]))
+
+    def test_reset_needs_a_restart_that_was_seen(self) -> None:
+        self.assertEqual(self.run_on(Dongle(enters=False), "reset")["result"], "fail")
+        dongle = Dongle()
+
+        def back(attempt):
+            found = attempt()
+            dongle.mode = "firmware"
+            return found
+
+        with mock.patch.object(ciot_flash, "wait_for", back):
+            self.assertEqual(self.run_on(dongle, "reset")["result"], "pass")
+
+    def test_dongle_cannot_be_erased_or_recovered(self) -> None:
+        for operation in ("erase", "recover"):
+            self.assertEqual(self.run_on(Dongle(), operation)["result"], "blocked")
+        self.assertEqual(self.run_on(Dongle(), keep=True)["result"], "blocked")
 
 
 class Clock:
@@ -420,7 +611,7 @@ class HealthTests(unittest.TestCase):
             mock.patch.object(ciot_flash.time, "monotonic", clock.monotonic),
             mock.patch.object(ciot_flash.time, "sleep", clock.sleep),
         ):
-            ciot_flash.wait_for_core({"port": "PORT1", "baud": 115200}, protocol, run)
+            ciot_flash.wait_for_core(SimpleNamespace(kind="uart"), protocol, run)
         return run
 
     def test_steady_core_is_healthy(self) -> None:

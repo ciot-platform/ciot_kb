@@ -27,9 +27,10 @@ from ciot_run import HostProgram, Run, find_program, refused
 
 SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
 SCHEMA = 1
-TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040")
+TARGETS = ("windows", "linux", "wsl", "esp32", "esp32s3", "esp8266", "nrf52-pca10040", "nrf52840-pca10059")
 # Joins the Wi-Fi network by itself, so the board can be reached over HTTP.
 NETWORK_CONFIG = "examples/testbench/esp32/sdkconfig.network"
+NETWORK_TARGETS = ("esp32", "esp32s3")
 # The testbench is the only firmware that every scenario can rely on.
 TESTBENCH = {
     "windows": "examples/testbench/host",
@@ -37,10 +38,14 @@ TESTBENCH = {
     "wsl": "examples/testbench/host",
     "esp32": "examples/testbench/esp32",
     "esp32s3": "examples/testbench/esp32",
+    "esp8266": "examples/testbench/esp8266",
     "nrf52-pca10040": "examples/testbench/nrf",
+    "nrf52840-pca10059": "examples/testbench/nrf",
 }
 MAX_SECONDS, CLEANUP_SECONDS, REQUEST_SECONDS = 3600, 60, 5.0
-MAX_STEPS, MAX_BURST = 100, 32
+MAX_STEPS, MAX_BURST, MAX_FLOOD = 100, 32, 1000
+# Between the requests of a flood, so that the device can take each one.
+FLOOD_PAUSE = 0.02
 # Longer than the bounded operations that can still be running when the time of the scenario ends.
 LEASE_MARGIN = 1800
 DATA_TYPES = {"config": 2, "status": 3, "info": 5}
@@ -70,6 +75,7 @@ STEPS = {
     "check_build": kind(optional="within", operation="read", evidence="api_reported"),
     "read": kind("iface data", "expect expect_error within via", "read", "api_reported"),
     "send": kind("iface data", "expect expect_error seconds via", "configure", "api_reported"),
+    "flood": kind("iface data count via", "", "read"),
     "burst": kind("iface data count", "min_ok min_busy over port", "read", "api_reported"),
     "expect_log": kind("pattern", "within", "read", "api_reported"),
     "gpio_configure": kind("pins", "blink_ms", "gpio", "api_reported"),
@@ -364,8 +370,9 @@ def check_step(step: dict[str, Any], started: dict[str, str], inputs: dict[str, 
         known = known or group == "inputs" and rest in inputs
         known = known or group in started and rest in ("url", "host", "port", "app_url")
         require(known, f"unknown placeholder ${{{text}}}")
-    if name in ("read", "send"):
+    if name in ("read", "send", "flood"):
         check_message(resolve(step, sample), protocol)
+        require(name != "flood" or whole(step["count"], 1, MAX_FLOOD), f"count must be a whole number from 1 to {MAX_FLOOD}")
         if via := step.get("via"):
             require(isinstance(via, dict) and set(via) == {"fixture", "pub", "sub"}, "via needs fixture, pub, and sub")
             require(started.get(via["fixture"]) == "mqtt", "via needs an mqtt fixture that was started before")
@@ -474,7 +481,7 @@ class Options:
 
 
 def configuration(options: Options) -> str | None:
-    return NETWORK_CONFIG if options.transport == "http" and options.target in ESP_TARGETS else None
+    return NETWORK_CONFIG if options.transport == "http" and options.target in NETWORK_TARGETS else None
 
 
 def manifest_path(options: Options) -> Path:
@@ -590,7 +597,7 @@ class Runner:
             else:
                 self.values["wifi.ssid"], self.values["wifi.password"] = network
         for step in steps:
-            if step["do"] in ("read", "send", "burst"):
+            if step["do"] in ("read", "send", "flood", "burst"):
                 try:
                     check_message(resolve(step, lambda name: self.values.get(name, sample(name))), self.protocol)
                 except Invalid as error:
@@ -905,8 +912,11 @@ class Runner:
             if self.running_build() == manifest["build_id"]:
                 details["already_on_board"] = True
                 return
-        self.touched = True
+        first, self.touched = not self.touched, True
         self.program_board("flash", details)
+        if first and (faults := self.run.recorder.forget_faults()):
+            # The log shows them, but they belong to the image that was on the board before.
+            details["faults_of_previous_firmware"] = faults
         self.connect(self.open_transport("read", []))
 
     def require_build(self, manifest: dict[str, Any]) -> None:
@@ -989,6 +999,23 @@ class Runner:
         details["found"] = {path: self.run.redactor.text(shown(value)) for path, value in found.items()}
         wrong = [f"{path} is {shown(value)}, expected {expected[path]}" for path, value in found.items() if not matches(value, expected[path])]
         return "; ".join(wrong)
+
+    def do_flood(self, step: dict[str, Any], details: dict[str, Any]) -> None:
+        """Send reads over MQTT without waiting for an answer: the device publishes one for each that it takes."""
+        session = self.current()
+        iface = self.protocol.IfaceType.Value(f"IFACE_TYPE_{step['iface']}")
+        if iface not in session.ids:
+            raise Refused(f"the firmware has no {step['iface']} interface")
+        with self.client_for(step) as client:
+            assert client is not None
+            for number in range(1, step["count"] + 1):
+                request = self.protocol.Msg(
+                    id=number,
+                    iface=self.protocol.IfaceInfo(id=session.ids[iface], type=iface),
+                    data=self.protocol.MsgData(get_data=self.protocol.GetData(type=DATA_TYPES[step["data"]])),
+                )
+                client.transport.send(request.SerializeToString(), REQUEST_SECONDS)
+                self.pause(self.remaining(FLOOD_PAUSE))
 
     def do_burst(self, step: dict[str, Any], details: dict[str, Any]) -> None:
         """Send the same read on many connections at once. Every answer must be right or say busy."""

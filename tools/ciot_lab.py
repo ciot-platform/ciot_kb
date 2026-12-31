@@ -23,8 +23,9 @@ import local_state as lab  # noqa: E402
 from ciot_build import DEFAULT_PROJECTS, build, local_secrets  # noqa: E402
 from ciot_client import load_protocol, redact  # noqa: E402
 from ciot_control import BLINK_MS, HOST_URL, control  # noqa: E402
-from ciot_flash import ESP_TARGETS, FLASH_BAUD, known_good_manifest, operate  # noqa: E402
+from ciot_flash import DONGLE, ESP_TARGETS, FLASH_BAUD, PROGRAMMERS, known_good_manifest, operate  # noqa: E402
 from ciot_issue import Github, IssueError, Reporter, load_plan, make_plan, make_report, parse_reference, plan_path  # noqa: E402
+from ciot_protos import CompareError, compare  # noqa: E402
 from ciot_run import monitor_device, run_program  # noqa: E402
 from ciot_scenario import (  # noqa: E402
     SCENARIOS,
@@ -35,11 +36,13 @@ from ciot_scenario import (  # noqa: E402
 )
 
 KB_ROOT = Path(__file__).resolve().parents[1]
-NRF_TARGETS = {"nrf52-pca10040", "nrf51", "nrf"}
+NRF_TARGETS = {"nrf52-pca10040", DONGLE, "nrf51", "nrf"}
 BUILD_TARGETS = tuple(DEFAULT_PROJECTS)
 PROGRAMMING = {"flash", "erase", "reset", "recover"}
 DEFAULT_PORTS = {"http": 80, "mqtt": 1883}
 VERSION = re.compile(r"\d+\.\d+(?:\.\d+)*[a-z]?")
+# ciot_c builds with ESP-IDF 5 only: ciot-platform/ciot_c#172.
+SUPPORTED_IDF_MAJOR = "5"
 EXIT_CODES = {"pass": 0, "blocked": 5, "needs_human": 5, "not_applicable": 5, "fail": 6}
 MAX_RUN_SECONDS = 3600
 
@@ -50,11 +53,12 @@ def host_target() -> str:
     return "wsl" if "microsoft" in platform.release().lower() else "linux"
 
 
-def command_output(command: list[str], timeout: float = 20.0) -> str:
+def command_output(command: list[str], timeout: float = 20.0, **environment: str) -> str:
     """Return the output of a read-only command, or an empty string when it fails."""
     try:
         result = subprocess.run(
-            command, capture_output=True, text=True, errors="replace", check=False, timeout=timeout, stdin=subprocess.DEVNULL
+            command, capture_output=True, text=True, errors="replace", check=False, timeout=timeout,
+            stdin=subprocess.DEVNULL, env={**os.environ, **environment},
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -126,6 +130,7 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
         python = Path(environment) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         found.append({
             "path": active,
+            "active": True,
             "selected": True,
             "python": str(python) if environment else "",
             "activation_script": "",
@@ -148,6 +153,9 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
             continue
         known = {os.path.normcase(entry["path"]) for entry in found}
         for entry in sorted(entries, key=lambda item: not item["selected"]):
+            if found and not found[0]["python"] and os.path.normcase(entry["path"]) == os.path.normcase(found[0]["path"]):
+                # Only IDF_PATH was set, without the rest of the environment.
+                found[0].update({key: entry[key] for key in ("python", "activation_script", "tools_path")})
             if os.path.normcase(entry["path"]) in known or not (Path(entry["path"]) / "tools" / "idf.py").is_file():
                 continue
             entry["selected"] = entry["selected"] and not found
@@ -156,6 +164,14 @@ def find_idf(files: list[Path]) -> list[dict[str, Any]]:
         entry["version"] = idf_version(Path(entry["path"]))
         entry["compilers"] = idf_compilers(entry["tools_path"]) if entry["tools_path"] else []
     return found
+
+
+def order_idf(entries: list[dict[str, Any]], wanted: str) -> list[dict[str, Any]]:
+    """Put the installation for the builds first: the wanted version, then the active one, then a supported one."""
+    for entry in entries:
+        entry["supported"] = entry["version"].partition(".")[0] == SUPPORTED_IDF_MAJOR
+        entry["wanted"] = bool(wanted) and f"{entry['version']}.".startswith(f"{wanted}.")
+    return sorted(entries, key=lambda item: (not item["wanted"], not item.get("active"), not item["supported"]))
 
 
 def find_esptool(idf: list[dict[str, Any]]) -> list[str] | None:
@@ -167,12 +183,25 @@ def find_esptool(idf: list[dict[str, Any]]) -> list[str] | None:
     return next((command for command in commands if command_output([*command, "version"])), None)
 
 
+def programmers(idf: list[dict[str, Any]]) -> dict[str, list[str] | None]:
+    return {"esptool": find_esptool(idf), "nrfjprog": first_path("nrfjprog"), "nrfutil": first_path("nrfutil")}
+
+
 def find_esp8266_sdk() -> str:
     for name in ("ESP8266_RTOS_SDK_PATH", "IDF_PATH"):
         value = os.environ.get(name)
         if value and is_esp8266_sdk(Path(value)):
             return value
     return ""
+
+
+def find_esp8266_python(sdk: str) -> list[str] | None:
+    """Return a Python that has the packages of the SDK, which are older than those of ESP-IDF."""
+    if not sdk:
+        return None
+    check = [str(Path(sdk) / "tools" / "check_python_dependencies.py"), "-r", str(Path(sdk) / "requirements.txt")]
+    names = [os.environ.get("ESP8266_PYTHON", ""), lab.command_path("python3"), lab.command_path("python")]
+    return next(([name] for name in names if name and command_output([name, *check], IDF_PATH=sdk)), None)
 
 
 def find_nrf_sdk() -> str:
@@ -189,19 +218,24 @@ def package_version(name: str) -> str:
 
 
 def find_tools() -> dict[str, Any]:
-    idf = find_idf(eim_files())
+    wanted = os.environ.get("CIOT_IDF_VERSION", "")
+    idf = order_idf(find_idf(eim_files()), wanted)
+    esp8266_sdk = find_esp8266_sdk()
     return {
         "cmake": tool(first_path("cmake"), "--version"),
         "c_compiler": tool(first_path("gcc", "cc", "clang"), "-dumpfullversion"),
         "make": tool(first_path("make", "mingw32-make"), "--version"),
         "ninja": tool(first_path("ninja"), "--version"),
         "esp_idf": idf,
+        "esp_idf_wanted": wanted,
         "esptool": tool(find_esptool(idf), "version"),
-        "esp8266_rtos_sdk": {"path": find_esp8266_sdk(), "version": ""},
+        "esp8266_rtos_sdk": {"path": esp8266_sdk, "version": ""},
+        "esp8266_python": tool(find_esp8266_python(esp8266_sdk), "--version"),
         "xtensa_lx106_gcc": tool(first_path("xtensa-lx106-elf-gcc"), "-dumpfullversion"),
         "gnu_arm": tool(first_path("arm-none-eabi-gcc"), "-dumpfullversion"),
         "nrf5_sdk_17": {"path": find_nrf_sdk(), "version": ""},
         "nrfjprog": tool(first_path("nrfjprog"), "--version"),
+        "nrfutil": tool(first_path("nrfutil"), "--version"),
         "jlink": find_jlink(),
         "python_packages": {name: package_version(name) for name in ("protobuf", "pyserial", "paho-mqtt")},
     }
@@ -266,13 +300,28 @@ def build_reasons(target: str, context: Context) -> list[str]:
             context,
             esp8266_rtos_sdk="ESP8266 RTOS SDK (ESP8266_RTOS_SDK_PATH or IDF_PATH)",
             xtensa_lx106_gcc="xtensa-lx106-elf-gcc",
-            make="Make",
+            cmake="CMake",
         )
+        if context.tools["esp8266_rtos_sdk"]["path"]:
+            reasons += missing(context, esp8266_python="a Python with the packages of the ESP8266 SDK (ESP8266_PYTHON)")
+        if context.tools["cmake"]["version"].startswith("4."):
+            reasons.append("the ESP8266 SDK needs CMake 3, and the first one on the PATH is CMake 4")
+        if not context.tools["make"]["path"] and not context.tools["ninja"]["path"]:
+            reasons.append("neither Make nor Ninja was found")
     elif target in ESP_TARGETS:
         if not context.tools["esp_idf"]:
             return [*reasons, "ESP-IDF was not found (IDF_PATH or the Espressif Installation Manager)"]
         # Builds use the first one.
         idf = context.tools["esp_idf"][0]
+        wanted = context.tools.get("esp_idf_wanted", "")
+        if wanted and not idf.get("wanted"):
+            versions = ", ".join(sorted(entry["version"] for entry in context.tools["esp_idf"]))
+            return [*reasons, f"ESP-IDF {wanted} (CIOT_IDF_VERSION) is not installed; found {versions}"]
+        if not wanted and not idf.get("supported", True):
+            reasons.append(
+                f"ciot_c does not build with ESP-IDF {idf['version']}; use version {SUPPORTED_IDF_MAJOR}, or select this one "
+                "with CIOT_IDF_VERSION"
+            )
         if not idf["python"] or not Path(idf["python"]).is_file():
             reasons.append(f"the Python environment of ESP-IDF {idf['version']} was not found; run its install or activation script")
         if target not in idf["compilers"]:
@@ -382,7 +431,11 @@ def operation_reasons(
         reasons = [reason] if (reason := lab.operation_block(device_id, device, operation, pins)) else []
 
     if operation in PROGRAMMING:
-        if target in NRF_TARGETS:
+        if target == DONGLE:
+            if operation in ("erase", "recover"):
+                return [f"{operation} is not available on {target}: only its USB bootloader can write it"]
+            reasons += capability_reasons(device, "dfu") + missing(context, nrfutil="nrfutil")
+        elif target in NRF_TARGETS:
             reasons += capability_reasons(device, "program-jlink")
             reasons += missing(context, nrfjprog="nrfjprog", jlink="J-Link software")
         elif target in ESP_TARGETS:
@@ -543,18 +596,19 @@ def monitor(args: argparse.Namespace) -> int:
 
 def board_operation(args: argparse.Namespace) -> int:
     options: dict[str, Any] = {}
+    target = lab.load_state(lab.state_path())["devices"].get(args.device, {}).get("target", "")
     if args.command == "flash":
-        state = lab.load_state(lab.state_path())
-        target = state["devices"].get(args.device, {}).get("target", "")
         options["manifest_path"] = args.manifest or lab.state_path().parent / "builds" / target / "manifest.json"
         options["keep"] = args.save_known_good
     if args.command != "reset":
         options["baud"] = args.baud
-    if args.command == "recover" or options.get("keep"):
+    if args.command in ("flash", "recover"):
+        options["kind"] = args.transport
+    if args.command == "recover" or options.get("keep") or target == DONGLE:
         options["protocol"] = load_protocol(str(ciot_c_path() / "scripts"))
     source = find_repo("ciot_c")["path"]
     known = local_secrets(Path(source)) if source else []
-    tools = {"esptool": find_esptool(find_idf(eim_files())), "nrfjprog": first_path("nrfjprog")}
+    tools = programmers(find_idf(eim_files()))
     return report_result(operate(args.command, args.device, args.owner, args.profile, tools, known, **options))
 
 
@@ -598,17 +652,17 @@ def pin_state(value: str) -> tuple[int, str]:
 def scenario_services(source: Path, protocol: Any) -> Services:
     context = Context(host_target(), find_tools(), {"ciot_c": find_repo("ciot_c")}, ports=[])
     known = local_secrets(source)
-    tools = {"esptool": find_esptool(context.tools["esp_idf"]), "nrfjprog": first_path("nrfjprog")}
+    tools = programmers(context.tools["esp_idf"])
 
     def repository() -> dict[str, Any]:
         return find_repo("ciot_c")
 
     def program(operation: str, device_id: str, owner: str, profile: str, manifest: Path) -> dict[str, Any]:
-        options = {"manifest_path": manifest} if operation == "flash" else {}
-        return operate(operation, device_id, owner, profile, tools, known, **options)
+        options: dict[str, Any] = {"manifest_path": manifest} if operation == "flash" else {}
+        return operate(operation, device_id, owner, profile, tools, known, protocol, **options)
 
     def program_reasons(target: str) -> list[str]:
-        name = "esptool" if target in ESP_TARGETS else "nrfjprog"
+        name = PROGRAMMERS[target]
         return [] if tools[name] else [f"{name} was not found"]
 
     return Services(
@@ -675,15 +729,30 @@ def issue(args: argparse.Namespace) -> int:
             commit = command_output(["git", "-C", str(source), "rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}"])
             if not re.fullmatch(r"[0-9a-f]{40}", commit):
                 raise ValueError(f"{args.commit} is not a commit of {source}")
-            print(json.dumps(make_plan(github, repository, number, commit), indent=2))
+            kb_commit = command_output(["git", "-C", str(KB_ROOT), "rev-parse", "HEAD"])
+            print(json.dumps(make_plan(github, repository, number, commit, kb_commit), indent=2))
             return 0
         protocol = load_protocol(str(source / "scripts"))
         scenarios = {path.stem: load(path, protocol) for path in SCENARIOS.glob("*.json")}
         plan = load_plan(plan_path(repository, number), args.issue, scenarios)
-        reporter = Reporter(github, plan, scenarios, lab.state_path().parent / "runs", local_secrets(source))
+        protos = find_repo("ciot_protos")["path"]
+        reporter = Reporter(
+            github, plan, scenarios, lab.state_path().parent / "runs", local_secrets(source),
+            (lambda commit, branch: compare_protos(source, commit, Path(protos), branch)) if protos else None,
+        )
         return report_result(make_report(reporter, args.publish))
     except IssueError as error:
         return report_result({"result": "blocked", "reasons": [str(error)]})
+
+
+def compare_protos(source: Path, commit: str, protos: Path, branch: str) -> list[str]:
+    """Use the published branch: the checkout can be on another one, or have local changes."""
+    git = ["git", "-C", str(protos)]
+    subprocess.run([*git, "fetch", "--quiet", "origin"], stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=60)
+    found = command_output([*git, "rev-parse", "--verify", "--quiet", "--end-of-options", f"origin/{branch}^{{commit}}"])
+    if not found:
+        raise CompareError(f"ciot_protos has no branch {branch}")
+    return compare(source, commit, protos, found.splitlines()[-1])
 
 
 def scenario_input(value: str) -> tuple[str, str]:
@@ -721,6 +790,8 @@ def fault(value: str) -> tuple[str, Any]:
     }
     if name in ("drop", "truncate", "mute", "hold") and not setting:
         return name, True
+    if name == "stall" and setting:
+        return name, setting
     if name not in limits:
         raise argparse.ArgumentTypeError(f"unknown fault: {value}")
     kind, low, high = limits[name]
@@ -789,10 +860,14 @@ def parser() -> argparse.ArgumentParser:
         operator.add_argument("--profile", default="runtime", help="saved serial profile")
         if name != "reset":
             operator.add_argument("--baud", type=int, default=FLASH_BAUD, help="programming speed of ESP boards")
+        if name in ("flash", "recover"):
+            operator.add_argument(
+                "--transport", choices=("uart", "http"), default="uart", help="how the Core is asked whether the firmware works"
+            )
         if name == "flash":
             operator.add_argument("--manifest", type=Path, help="build manifest; the default is the last example build")
             operator.add_argument(
-                "--save-known-good", action="store_true", help="keep the image for recover, if the Core answers over UART"
+                "--save-known-good", action="store_true", help="keep the image for recover, if the Core answers"
             )
         operator.set_defaults(handler=board_operation)
     add_control_commands(subcommands)

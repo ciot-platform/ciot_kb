@@ -20,7 +20,7 @@ from ciot_client import (  # noqa: E402
     TransportError,
     UartTransport,
 )
-from ciot_flash import ESP_TARGETS, Failed, Refused  # noqa: E402
+from ciot_flash import DONGLE, ESP_TARGETS, Failed, Refused, http_transport  # noqa: E402
 from ciot_run import Run, refused  # noqa: E402
 
 HOST_URL = "http://127.0.0.1:5050/v1/device"
@@ -64,15 +64,7 @@ def board_transport(
         if not serial.get("port"):
             raise Refused(f"device {device_id} has no saved serial profile {profile or 'runtime'}")
         return device, UartTransport(serial["port"], serial["baud"])
-    found = [
-        item
-        for name, item in device.get("endpoints", {}).items()
-        if item["protocol"] == "http" and profile in (None, name)
-    ]
-    if len(found) != 1:
-        raise Refused(f"device {device_id} has {len(found)} matching http endpoints; save one, or select it with --profile")
-    route = found[0].get("path", "")
-    return device, HttpTransport(f"http://{found[0]['host']}:{found[0].get('port') or 80}/{route.lstrip('/')}")
+    return device, http_transport(device_id, device, profile)
 
 
 class Session:
@@ -159,6 +151,9 @@ class Session:
         if self.device is None or self.device["target"] in lab.HOST_TARGETS:
             if hardware not in ("win32", "linux"):
                 raise Refused(f"the program at this address reports the hardware {hardware}, not a host")
+            return
+        if self.device["target"] == DONGLE:
+            # It only answers over USB, whose identity has the serial number of the chip and was already checked.
             return
         # The nRF52 firmware sends its two number words with the lowest byte first.
         reported = f"mac-{number.hex(':')}" if self.device["target"] in ESP_TARGETS else f"nrf-{number[::-1].hex()}"

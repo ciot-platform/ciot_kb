@@ -135,7 +135,7 @@ class FirmwareBuildTests(BuildTestCase):
             flasher = {
                 "flash_files": {"0x10000": "app.bin", "0x1000": "bootloader.bin"},
                 "flash_settings": {"flash_size": "4MB"},
-                "extra_esptool_args": {"chip": chip},
+                "extra_esptool_args": {"chip": chip} if chip else {},
             }
             (builder.build / "flasher_args.json").write_text(json.dumps(flasher), encoding="utf-8")
             (builder.build / "project_description.json").write_text('{"app_elf": "app.elf"}', encoding="utf-8")
@@ -200,7 +200,7 @@ class FirmwareBuildTests(BuildTestCase):
         self.assertFalse(manifest["configuration"]["derived_for_target"])
         defaults = Path(manifest["log"]).with_name("sdkconfig.defaults")
         self.assertEqual(defaults.read_text(encoding="utf-8"), "CONFIG_KEEP=y\n")
-        self.assertIn(f"-DSDKCONFIG_DEFAULTS={defaults}", self.commands[0][0])
+        self.assertIn(f"-DSDKCONFIG_DEFAULTS={defaults.as_posix()}", self.commands[0][0])
 
     def test_success_without_the_expected_image_is_a_failure(self) -> None:
         with self.fake_idf("esp32", files=("bootloader.bin",)):
@@ -246,11 +246,29 @@ class FirmwareBuildTests(BuildTestCase):
             with self.assertRaises(ValueError):
                 self.build("esp32", self.tools, project=project)
 
-    def test_nrf_uses_the_sdk_and_an_external_output_folder(self) -> None:
+    def test_esp8266_images_have_offsets_and_an_id(self) -> None:
+        names = ("esp8266_rtos_sdk", "esp8266_python", "xtensa_lx106_gcc", "cmake", "ninja", "make")
+        tools = {name: {"path": str(self.root / name / "tool"), "version": "3.30.2"} for name in names}
+        for text, separate in (('CONFIG_IDF_TARGET="esp8266"\n', False), ("CONFIG_KEEP=y\n", True)):
+            self.write("examples/esp8266/sdkconfig", text)
+            with self.subTest(text), mock.patch.dict(os.environ, {"MSYSTEM": "MINGW32"}), self.fake_idf(None):
+                manifest = self.build("esp8266", tools)
+            command, environment = self.commands[-1]
+            self.assertEqual((manifest["result"], manifest["reasons"]), ("pass", []))
+            self.assertEqual([item.get("offset") for item in manifest["artifacts"]], ["0x1000", "0x10000", None])
+            self.assertIn(f"-DCIOT_BUILD_ID={manifest['build_id']}", command)
+            self.assertEqual(any(item.startswith("-DSDKCONFIG_DEFAULTS=") for item in command), separate)
+            self.assertFalse([item for item in command if item.startswith("-D") and "\\" in item])
+            self.assertEqual(environment["IDF_PATH"], tools["esp8266_rtos_sdk"]["path"])
+            self.assertTrue(environment["PATH"].startswith(str(self.root / "esp8266_python")))
+            self.assertNotIn("MSYSTEM", environment)
+
+    def test_nrf_uses_the_sdk_and_a_relative_output_folder(self) -> None:
         sdk = self.root / "nordic" / "nRF5_SDK_17"
         (sdk / ciot_build.SOFTDEVICE).parent.mkdir(parents=True)
         (sdk / ciot_build.SOFTDEVICE).touch()
-        (self.source / "examples" / "nrf").mkdir()
+        self.write("examples/nrf/pca10040/armgcc/Makefile", "EXAMPLE_DIR ?= ../..\nAPP_DIR ?= $(EXAMPLE_DIR)\n")
+        self.write("examples/testbench/nrf/pca10040/armgcc/Makefile", "EXAMPLE_DIR := ../../../../nrf\nAPP_DIR := ../../..\n")
         tools = {
             "make": {"path": "make", "version": "4"},
             "gnu_arm": {"path": "/arm/bin/arm-none-eabi-gcc", "version": "10.3.1"},
@@ -263,13 +281,34 @@ class FirmwareBuildTests(BuildTestCase):
             (builder.build / "pca10040.hex").touch()
             (builder.build / "pca10040.out").touch()
 
-        with mock.patch.object(ciot_build.Builder, "run", run):
-            manifest = self.build("nrf52-pca10040", tools)
-        command, cwd = self.commands[0]
-        self.assertEqual([item["role"] for item in manifest["artifacts"]], ["softdevice", "flash", "elf"])
-        self.assertIn(f"NRF_PATH={sdk.parent.as_posix()}", command)
-        self.assertTrue(any(item.startswith("OUTPUT_DIRECTORY=") and "builds" in item for item in command))
-        self.assertEqual(cwd, self.source / "examples" / "nrf" / "pca10040" / "armgcc")
+        examples = self.source / "examples"
+        for project, application in (("examples/nrf", "nrf"), ("examples/testbench/nrf", "testbench")):
+            with self.subTest(project), mock.patch.object(ciot_build.Builder, "run", run):
+                manifest = self.build("nrf52-pca10040", tools, project=project)
+            command, cwd = self.commands[-1]
+            self.assertEqual([item["role"] for item in manifest["artifacts"]], ["softdevice", "flash", "elf"])
+            self.assertIn(f"NRF_PATH={sdk.parent.as_posix()}", command)
+            # The make rules of the SDK do not work with a drive letter in the output path.
+            self.assertIn("OUTPUT_DIRECTORY=build", command)
+            self.assertIn(f"EXAMPLE_DIR={(examples / 'nrf').as_posix()}", command)
+            self.assertIn(f"APP_DIR={(examples / application).as_posix()}", command)
+            makefile = (self.source / project / "pca10040" / "armgcc" / "Makefile").as_posix()
+            self.assertEqual((cwd / "Makefile").read_text(encoding="utf-8"), f"include {makefile}\n")
+        self.assertEqual(self.build("nrf52840-pca10059", tools)["result"], "blocked")
+        dongle = "examples/testbench/nrf/pca10059"
+        self.write(f"{dongle}/armgcc/Makefile", "EXAMPLE_DIR := ../../../../nrf\nAPP_DIR := ../../..\nBOARD_DIR ?= ..\n")
+
+        def run_dongle(builder, step, command, cwd=None):
+            run(builder, step, command, cwd)
+            for path in list(builder.build.iterdir()):
+                path.rename(path.with_stem("pca10059"))
+
+        with mock.patch.object(ciot_build.Builder, "run", run_dongle):
+            manifest = self.build("nrf52840-pca10059", tools)
+        self.assertEqual([item["role"] for item in manifest["artifacts"]], ["flash", "elf"])
+        self.assertIn(f"BOARD_DIR={(self.source / dongle).as_posix()}", self.commands[-1][0])
+        self.write("examples/nrf/pca10040/armgcc/Makefile", "all:\n")
+        self.assertEqual(self.build("nrf52-pca10040", tools)["result"], "blocked")
 
 
 class BuildCommandTests(unittest.TestCase):
